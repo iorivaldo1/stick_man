@@ -1,0 +1,5 @@
+{
+  "name": "3D 角色动作展示台",
+  "description": "3D 角色模型与独立骨骼动作展示台，支持模型与动作的自由组合与实时循环切换。",
+  "requestFramePermissions": []
+}

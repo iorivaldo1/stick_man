@@ -10,5 +10,9 @@
     height: 100%;
     overflow: hidden;
     background-color: #1e222b;
+    color: #f1f5f9;
+    font-family: "Plus Jakarta Sans", -apple-system, BlinkMacSystemFont, "PingFang SC",
+      "Microsoft YaHei", sans-serif;
+    -webkit-font-smoothing: antialiased;
   }
 }
