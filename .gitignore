@@ -1,0 +1,29 @@
+# Qt / qmake 生成物
+*.pro.user
+*.pro.user.*
+Makefile
+Makefile.*
+build-*/
+debug/
+release/
+*.o
+*.obj
+
+# Qt Creator 本地配置
+*.autosave
+.qmake.stash
+CMakeLists.txt.user*
+
+# Visual Studio
+.vs/
+*.vcxproj*
+*.sln
+*.pdb
+*.ilk
+*.exe
+*.dll
+
+# 其它
+*.log
+.DS_Store
+Thumbs.db
