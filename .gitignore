@@ -27,3 +27,13 @@ CMakeLists.txt.user*
 *.log
 .DS_Store
 Thumbs.db
+
+
+# Node / Vite
+node_modules/
+dist/
+dist-ssr/
+*.local
+
+# 编辑器（可选，如不需要提交本地 IDE 配置）
+.vscode/

@@ -1,8 +1,0 @@
-{
-  "name": "CubeBox",
-  "description": "Interactive 3D WebGL2 textured rotating cube ported from OpenGL/C++, with real-time dual-texture blending.",
-  "requestFramePermissions": [],
-  "majorCapabilities": [
-    "MAJOR_CAPABILITY_SERVER_SIDE_GEMINI_API"
-  ]
-}
