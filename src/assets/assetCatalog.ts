@@ -77,8 +77,6 @@ interface RemoteAssetRaw {
 }
 
 const UPLOAD_CHUNK_BYTES = 4 * 1024 * 1024; // 4 MB chunks stay well under typical Nginx limits
-const DOWNLOAD_CHUNK_BYTES = 4 * 1024 * 1024; // 4 MB HTTP Range chunks
-const CHUNKED_DOWNLOAD_THRESHOLD = 6 * 1024 * 1024; // Switch to Range chunking above 6 MB
 const GLB_MAGIC_UINT32 = 0x46546c67; // "glTF" little-endian
 
 // In-memory-only admin write token (never persisted to localStorage or source code)
@@ -558,85 +556,7 @@ export async function deleteRemoteAsset(
   return { deleted: { type, name }, catalog };
 }
 
-async function fetchRangeChunkWithRetry(
-  url: string,
-  start: number,
-  end: number,
-  signal?: AbortSignal
-): Promise<Uint8Array> {
-  let lastError: Error | null = null;
-  for (let attempt = 0; attempt < 3; attempt++) {
-    if (signal?.aborted) {
-      throw new DOMException('已取消加载', 'AbortError');
-    }
-    try {
-      const res = await fetch(url, {
-        method: 'GET',
-        headers: { Range: `bytes=${start}-${end}` },
-        signal,
-      });
-      if (res.status !== 206 && res.status !== 200) {
-        const errBody = (await res.json().catch(() => ({}))) as { error?: string };
-        throw new Error(errBody.error || `分片下载失败（HTTP ${res.status}）`);
-      }
-      const chunkBuf = await res.arrayBuffer();
-      return new Uint8Array(chunkBuf);
-    } catch (err) {
-      if ((err as Error)?.name === 'AbortError') throw err;
-      lastError = err instanceof Error ? err : new Error('分片下载中断');
-    }
-  }
-  throw lastError ?? new Error('分片下载失败，请稍后重试');
-}
-
-async function downloadInRangeChunks(
-  url: string,
-  totalBytes: number,
-  assetName: string,
-  source: AssetSource,
-  signal?: AbortSignal,
-  onProgress?: (info: DownloadProgressInfo) => void
-): Promise<ArrayBuffer> {
-  const assembled = new Uint8Array(totalBytes);
-  let offset = 0;
-
-  onProgress?.({
-    assetName,
-    source,
-    loadedBytes: 0,
-    totalBytes,
-    percent: 0,
-  });
-
-  while (offset < totalBytes) {
-    const end = Math.min(totalBytes - 1, offset + DOWNLOAD_CHUNK_BYTES - 1);
-    const chunk = await fetchRangeChunkWithRetry(url, offset, end, signal);
-
-    if (chunk.byteLength === 0) {
-      throw new Error('分片下载返回空数据，请重试');
-    }
-
-    const expectedLen = end - offset + 1;
-    if (offset === 0 && chunk.byteLength === totalBytes) {
-      assembled.set(chunk, 0);
-      offset = totalBytes;
-    } else {
-      const copyLen = Math.min(chunk.byteLength, expectedLen, totalBytes - offset);
-      assembled.set(chunk.subarray(0, copyLen), offset);
-      offset += copyLen;
-    }
-
-    onProgress?.({
-      assetName,
-      source,
-      loadedBytes: offset,
-      totalBytes,
-      percent: Math.min(100, Math.round((offset / totalBytes) * 100)),
-    });
-  }
-
-  return assembled.buffer;
-}
+class NonRetryableDownloadError extends Error {}
 
 async function downloadStreamingSingle(
   url: string,
@@ -649,14 +569,34 @@ async function downloadStreamingSingle(
   const res = await fetch(url, { signal });
   if (!res.ok) {
     const errBody = (await res.json().catch(() => ({}))) as { error?: string };
-    throw new Error(errBody.error || `加载资产失败（HTTP ${res.status}）`);
+    const message = errBody.error || `加载资产失败（HTTP ${res.status}）`;
+    if (res.status >= 400 && res.status < 500) {
+      throw new NonRetryableDownloadError(message);
+    }
+    throw new Error(message);
   }
 
   const headerLen = Number(res.headers.get('content-length') || 0);
   const totalBytes = headerLen > 0 ? headerLen : knownSize;
 
+  onProgress?.({
+    assetName,
+    source,
+    loadedBytes: 0,
+    totalBytes,
+    percent: totalBytes ? 0 : null,
+  });
+
   if (!res.body) {
-    return res.arrayBuffer();
+    const buffer = await res.arrayBuffer();
+    onProgress?.({
+      assetName,
+      source,
+      loadedBytes: buffer.byteLength,
+      totalBytes: totalBytes ?? buffer.byteLength,
+      percent: 100,
+    });
+    return buffer;
   }
 
   const reader = res.body.getReader();
@@ -692,6 +632,31 @@ async function downloadStreamingSingle(
   return merged.buffer;
 }
 
+async function downloadStreamingWithRetry(
+  url: string,
+  knownSize: number | null,
+  assetName: string,
+  source: AssetSource,
+  signal?: AbortSignal,
+  onProgress?: (info: DownloadProgressInfo) => void
+): Promise<ArrayBuffer> {
+  let lastError: Error | null = null;
+  for (let attempt = 0; attempt < 3; attempt++) {
+    if (signal?.aborted) {
+      throw new DOMException('已取消加载', 'AbortError');
+    }
+    try {
+      return await downloadStreamingSingle(url, knownSize, assetName, source, signal, onProgress);
+    } catch (err) {
+      if ((err as Error)?.name === 'AbortError' || err instanceof NonRetryableDownloadError) {
+        throw err;
+      }
+      lastError = err instanceof Error ? err : new Error('下载中断，请稍后重试');
+    }
+  }
+  throw lastError ?? new Error('加载资产失败，请稍后重试');
+}
+
 export async function loadGlbBinaryWithCache(
   asset: Pick<ModelAsset, 'name' | 'url' | 'source' | 'sizeBytes'>,
   options?: {
@@ -707,26 +672,14 @@ export async function loadGlbBinaryWithCache(
   const totalBytes =
     typeof asset.sizeBytes === 'number' && asset.sizeBytes > 0 ? asset.sizeBytes : null;
 
-  let buffer: ArrayBuffer;
-  if (totalBytes !== null && totalBytes > CHUNKED_DOWNLOAD_THRESHOLD) {
-    buffer = await downloadInRangeChunks(
-      asset.url,
-      totalBytes,
-      asset.name,
-      asset.source,
-      options?.signal,
-      options?.onProgress
-    );
-  } else {
-    buffer = await downloadStreamingSingle(
-      asset.url,
-      totalBytes,
-      asset.name,
-      asset.source,
-      options?.signal,
-      options?.onProgress
-    );
-  }
+  const buffer = await downloadStreamingWithRetry(
+    asset.url,
+    totalBytes,
+    asset.name,
+    asset.source,
+    options?.signal,
+    options?.onProgress
+  );
 
   if (!hasValidGlbMagic(buffer)) {
     throw new Error(`资产「${asset.name}」不是有效的二进制 GLB 文件`);
