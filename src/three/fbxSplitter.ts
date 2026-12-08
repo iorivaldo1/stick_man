@@ -2,6 +2,7 @@ import * as THREE from 'three';
 import { FBXLoader } from 'three/examples/jsm/loaders/FBXLoader.js';
 import { GLTFExporter } from 'three/examples/jsm/exporters/GLTFExporter.js';
 import { mergeVertices } from 'three/examples/jsm/utils/BufferGeometryUtils.js';
+import * as SkeletonUtils from 'three/examples/jsm/utils/SkeletonUtils.js';
 
 export interface ParsedClipInfo {
   index: number;
@@ -14,12 +15,14 @@ export interface ParsedFbxSession {
   fileName: string;
   hasModel: boolean;
   meshCount: number;
+  meshNames: string[];
   boneCount: number;
   clips: ParsedClipInfo[];
   defaultModelName: string;
   defaultAnimationName: string;
   sourceModelHeight: number;
   restHipsHeight: number;
+  createPreviewClone: () => { model: THREE.Object3D; clips: THREE.AnimationClip[] };
   exportGlbs: (options: SplitExportOptions) => Promise<SplitExportResult>;
   dispose: () => void;
 }
@@ -290,8 +293,12 @@ export async function parseFbxFile(file: File): Promise<ParsedFbxSession> {
 
   let meshCount = 0;
   let boneCount = 0;
+  const meshNames: string[] = [];
   group.traverse((obj) => {
-    if ((obj as THREE.Mesh).isMesh) meshCount++;
+    if ((obj as THREE.Mesh).isMesh) {
+      meshCount++;
+      if (obj.name) meshNames.push(obj.name);
+    }
     if ((obj as THREE.Bone).isBone && !/__skin\d+$/i.test(obj.name)) boneCount++;
   });
 
@@ -324,6 +331,7 @@ export async function parseFbxFile(file: File): Promise<ParsedFbxSession> {
     fileName: file.name,
     hasModel: meshCount > 0,
     meshCount,
+    meshNames,
     boneCount,
     clips: validClips.map((clip, index) => ({
       index,
@@ -335,6 +343,26 @@ export async function parseFbxFile(file: File): Promise<ParsedFbxSession> {
     defaultAnimationName,
     sourceModelHeight: Number.isFinite(rawSize.y) ? rawSize.y : 0,
     restHipsHeight: Number.isFinite(restHipsHeight) ? restHipsHeight : 0,
+    createPreviewClone: () => {
+      const cloned = SkeletonUtils.clone(group);
+      cloned.traverse((obj) => {
+        if ((obj as THREE.Mesh).isMesh) {
+          const mesh = obj as THREE.Mesh;
+          if (mesh.material) {
+            if (Array.isArray(mesh.material)) {
+              mesh.material = mesh.material.map((m) => toStandardMaterial(m).clone());
+            } else {
+              mesh.material = toStandardMaterial(mesh.material).clone();
+            }
+          }
+          mesh.frustumCulled = false;
+        }
+      });
+      return {
+        model: cloned,
+        clips: validClips.map((c) => c.clone()),
+      };
+    },
     exportGlbs: async (options: SplitExportOptions): Promise<SplitExportResult> => {
       if (disposed) {
         throw new Error('解析会话已释放，请重新选择文件');

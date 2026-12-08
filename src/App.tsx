@@ -2,11 +2,14 @@ import { useCallback, useEffect, useRef, useState } from 'react';
 import {
   ANIMATION_ASSETS,
   MODEL_ASSETS,
+  deleteProjectAsset,
   fetchAssetCatalog,
   uploadSplitAssets,
   type AnimationAsset,
+  type AssetCategory,
   type ModelAsset,
 } from './assets/assetCatalog';
+import AssetManagerModal from './components/AssetManagerModal';
 import ControlDock from './components/ControlDock';
 import FbxUploadModal, { type UploadedAssetsPayload } from './components/FbxUploadModal';
 import StageViewer from './components/StageViewer';
@@ -21,6 +24,7 @@ export default function App() {
   const [errorMessage, setErrorMessage] = useState<string | null>(null);
   const [hintMessage, setHintMessage] = useState<string | null>(null);
   const [pendingFbxFile, setPendingFbxFile] = useState<File | null>(null);
+  const [managerOpen, setManagerOpen] = useState(false);
 
   const hintTimerRef = useRef<number | null>(null);
   const activeModelNameRef = useRef(MODEL_ASSETS[0].name);
@@ -131,7 +135,6 @@ export default function App() {
         Boolean(response.saved.animation) &&
         response.saved.animation === activeAnimNameRef.current;
 
-      // Preserve current active preview seamlessly unless user explicitly overwrote the active asset
       applyRefreshedCatalog(
         response.catalog.models,
         response.catalog.animations,
@@ -142,6 +145,16 @@ export default function App() {
       if (response.saved.model) parts.push(`模型 ${response.saved.model}`);
       if (response.saved.animation) parts.push(`动作 ${response.saved.animation}`);
       showHint(`已保存到项目：${parts.join('、')}，可点击切换预览`);
+    },
+    [applyRefreshedCatalog, showHint]
+  );
+
+  const handleDeleteAsset = useCallback(
+    async (type: AssetCategory, name: string) => {
+      const response = await deleteProjectAsset(type, name);
+      applyRefreshedCatalog(response.catalog.models, response.catalog.animations, true);
+      const label = type === 'models' ? '模型' : '动作';
+      showHint(`已从项目中删除${label}「${name}」`);
     },
     [applyRefreshedCatalog, showHint]
   );
@@ -168,6 +181,7 @@ export default function App() {
         onCycleModel={handleCycleModel}
         onCycleAnimation={handleCycleAnimation}
         onSelectFbxFile={handleSelectFbxFile}
+        onOpenManager={() => setManagerOpen(true)}
       />
 
       <FbxUploadModal
@@ -176,6 +190,18 @@ export default function App() {
         existingAnimationNames={animations.map((a) => a.name)}
         onClose={() => setPendingFbxFile(null)}
         onSubmitSplit={handleSubmitSplit}
+      />
+
+      <AssetManagerModal
+        open={managerOpen}
+        models={models}
+        animations={animations}
+        activeModelName={activeModel.name}
+        activeAnimationName={activeAnimation.name}
+        onClose={() => setManagerOpen(false)}
+        onSelectModel={(idx) => setModelIndex(idx)}
+        onSelectAnimation={(idx) => setAnimationIndex(idx)}
+        onDeleteAsset={handleDeleteAsset}
       />
     </main>
   );

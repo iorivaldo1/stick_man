@@ -1,5 +1,5 @@
 import { useRef, type ChangeEvent } from 'react';
-import { Activity, Box, RefreshCw, Upload } from 'lucide-react';
+import { Activity, Box, RefreshCw, SlidersHorizontal, Upload } from 'lucide-react';
 
 interface ControlDockProps {
   modelName: string;
@@ -13,6 +13,7 @@ interface ControlDockProps {
   onCycleModel: () => void;
   onCycleAnimation: () => void;
   onSelectFbxFile: (file: File) => void;
+  onOpenManager: () => void;
 }
 
 export default function ControlDock({
@@ -27,6 +28,7 @@ export default function ControlDock({
   onCycleModel,
   onCycleAnimation,
   onSelectFbxFile,
+  onOpenManager,
 }: ControlDockProps) {
   const fileInputRef = useRef<HTMLInputElement | null>(null);
 
@@ -52,7 +54,7 @@ export default function ControlDock({
       )}
 
       <nav
-        aria-label="模型、动作切换与 FBX 上传控制栏"
+        aria-label="模型、动作切换与资产管理控制栏"
         className="pointer-events-auto flex max-w-[96vw] items-center overflow-x-auto rounded-xl border border-white/10 bg-[#14171f]/95 p-1.5 shadow-[0_14px_36px_rgba(0,0,0,0.45)]"
       >
         <button
@@ -118,7 +120,7 @@ export default function ControlDock({
           type="button"
           onClick={() => fileInputRef.current?.click()}
           aria-label="上传 FBX 文件并拆解保存到项目"
-          className="group flex min-h-[44px] items-center gap-2 rounded-lg px-4 py-2 text-left text-slate-100 transition-colors duration-150 hover:bg-sky-400/15 active:bg-sky-400/20 focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-sky-400/80 whitespace-nowrap shrink-0 cursor-pointer"
+          className="group flex min-h-[44px] items-center gap-2 rounded-lg px-3.5 py-2 text-left text-slate-100 transition-colors duration-150 hover:bg-sky-400/15 active:bg-sky-400/20 focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-sky-400/80 whitespace-nowrap shrink-0 cursor-pointer"
         >
           <Upload
             className="h-4 w-4 text-sky-400 transition-transform duration-150 group-hover:-translate-y-0.5 shrink-0"
@@ -127,6 +129,18 @@ export default function ControlDock({
           <span className="text-sm font-medium tracking-tight text-slate-100">
             上传 FBX
           </span>
+        </button>
+
+        <div className="mx-1 h-6 w-px bg-white/10 shrink-0" aria-hidden="true" />
+
+        <button
+          type="button"
+          onClick={onOpenManager}
+          aria-label="管理项目中的模型与动作文件"
+          className="flex min-h-[44px] items-center gap-2 rounded-lg px-3.5 py-2 text-left text-slate-200 transition-colors duration-150 hover:bg-white/[0.06] hover:text-slate-100 active:bg-white/[0.1] focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-sky-400/80 whitespace-nowrap shrink-0 cursor-pointer"
+        >
+          <SlidersHorizontal className="h-4 w-4 text-slate-400 shrink-0" aria-hidden="true" />
+          <span className="text-sm font-medium tracking-tight">管理</span>
         </button>
       </nav>
     </div>

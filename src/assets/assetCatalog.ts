@@ -85,3 +85,31 @@ export async function uploadSplitAssets(payload: {
   }
   return body as UploadSplitResponse;
 }
+
+export type AssetCategory = 'models' | 'animations';
+
+export interface DeleteAssetResponse {
+  deleted: {
+    type: AssetCategory;
+    name: string;
+  };
+  catalog: AssetCatalogResponse;
+}
+
+export async function deleteProjectAsset(
+  type: AssetCategory,
+  name: string
+): Promise<DeleteAssetResponse> {
+  const response = await fetch(
+    `/api/assets/${encodeURIComponent(type)}/${encodeURIComponent(name)}`,
+    { method: 'DELETE' }
+  );
+  const body = (await response.json().catch(() => ({}))) as Partial<DeleteAssetResponse> & {
+    error?: string;
+  };
+  if (!response.ok || !body.catalog) {
+    throw new Error(body.error || '删除失败，请稍后重试');
+  }
+  return body as DeleteAssetResponse;
+}
+

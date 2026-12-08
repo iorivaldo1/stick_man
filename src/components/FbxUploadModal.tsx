@@ -6,6 +6,7 @@ import {
   type ParsedFbxSession,
   type SplitExportResult,
 } from '../three/fbxSplitter';
+import FbxPreviewCanvas from './FbxPreviewCanvas';
 
 export interface UploadedAssetsPayload {
   modelName?: string;
@@ -161,11 +162,11 @@ export default function FbxUploadModal({
       role="dialog"
       aria-modal="true"
       aria-labelledby="fbx-upload-modal-title"
-      className="fixed inset-0 z-40 flex items-center justify-center bg-black/65 px-4"
+      className="fixed inset-0 z-40 flex items-center justify-center bg-black/65 px-4 py-6"
     >
-      <div className="w-full max-w-md rounded-xl border border-white/10 bg-[#14171f] text-slate-100 shadow-[0_24px_64px_rgba(0,0,0,0.65)]">
+      <div className="flex max-h-[90vh] w-full max-w-md flex-col rounded-xl border border-white/10 bg-[#14171f] text-slate-100 shadow-[0_24px_64px_rgba(0,0,0,0.65)]">
         {/* Modal header */}
-        <div className="flex items-start justify-between gap-4 border-b border-white/10 px-5 py-4">
+        <div className="flex items-start justify-between gap-4 border-b border-white/10 px-5 py-4 shrink-0">
           <div className="min-w-0">
             <h2
               id="fbx-upload-modal-title"
@@ -189,7 +190,7 @@ export default function FbxUploadModal({
         </div>
 
         {/* Modal body */}
-        <div className="px-5 py-4">
+        <div className="overflow-y-auto px-5 py-4">
           {isParsing && (
             <div className="flex flex-col items-center justify-center gap-3 py-10 text-center">
               <Loader2 className="h-6 w-6 animate-spin text-sky-400" aria-hidden="true" />
@@ -212,13 +213,29 @@ export default function FbxUploadModal({
 
           {!isParsing && session && (
             <div className="space-y-4">
-              {/* Quiet metadata summary */}
-              <div className="flex flex-wrap items-center gap-2 text-xs text-slate-400 tabular-nums">
-                <span>检测到 {session.meshCount} 个网格</span>
-                <span aria-hidden="true">·</span>
-                <span>{session.boneCount} 根骨骼</span>
-                <span aria-hidden="true">·</span>
-                <span>{session.clips.length} 段动画</span>
+              {/* 3D Preview of parsed FBX before saving */}
+              <FbxPreviewCanvas session={session} clipIndex={clipIndex} />
+
+              {/* Quiet metadata summary including mesh names */}
+              <div className="space-y-1">
+                <div className="flex flex-wrap items-center gap-2 text-xs text-slate-400 tabular-nums">
+                  <span>检测到 {session.meshCount} 个网格</span>
+                  <span aria-hidden="true">·</span>
+                  <span>{session.boneCount} 根骨骼</span>
+                  <span aria-hidden="true">·</span>
+                  <span>{session.clips.length} 段动画</span>
+                </div>
+                {session.meshNames.length > 0 && (
+                  <p
+                    className="truncate text-xs text-slate-500"
+                    title={session.meshNames.join('、')}
+                  >
+                    网格名称：{session.meshNames.slice(0, 4).join('、')}
+                    {session.meshNames.length > 4
+                      ? ` 等 ${session.meshNames.length} 个`
+                      : ''}
+                  </p>
+                )}
               </div>
 
               {/* Model export option */}
@@ -344,7 +361,7 @@ export default function FbxUploadModal({
         </div>
 
         {/* Modal footer */}
-        <div className="flex items-center justify-end gap-2.5 border-t border-white/10 px-5 py-3.5">
+        <div className="flex items-center justify-end gap-2.5 border-t border-white/10 px-5 py-3.5 shrink-0">
           <button
             type="button"
             onClick={onClose}

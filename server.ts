@@ -217,6 +217,47 @@ async function startServer() {
     }
   );
 
+  app.delete('/api/assets/:type/:name', async (req: Request, res: Response) => {
+    try {
+      const { type, name } = req.params;
+      if (type !== 'models' && type !== 'animations') {
+        res.status(400).json({ error: '资产类型仅支持 models 或 animations' });
+        return;
+      }
+
+      const decodedName = typeof name === 'string' ? name.trim() : '';
+      if (!isValidAssetName(decodedName)) {
+        res.status(400).json({ error: '资产名称不合法' });
+        return;
+      }
+
+      const baseDir = type === 'models' ? MODELS_DIR : ANIMATIONS_DIR;
+      const targetPath = resolveSafeGlbPath(baseDir, decodedName);
+
+      if (!fs.existsSync(targetPath)) {
+        res.status(404).json({ error: '未找到要删除的文件' });
+        return;
+      }
+
+      const currentCatalog = await getAssetCatalog();
+      const categoryItems = type === 'models' ? currentCatalog.models : currentCatalog.animations;
+      if (categoryItems.length <= 1) {
+        res.status(400).json({
+          error: type === 'models' ? '至少需要保留 1 个模型文件' : '至少需要保留 1 个动作文件',
+        });
+        return;
+      }
+
+      await fsp.unlink(targetPath);
+      const catalog = await getAssetCatalog();
+      res.json({ deleted: { type, name: decodedName }, catalog });
+    } catch (err) {
+      console.error('Failed to delete GLB asset:', err);
+      const msg = err instanceof Error ? err.message : '删除文件失败';
+      res.status(500).json({ error: msg });
+    }
+  });
+
   // Structured error handler for multer upload limits & API errors
   app.use((err: unknown, _req: Request, res: Response, next: NextFunction) => {
     if (err instanceof multer.MulterError) {
