@@ -97,13 +97,22 @@ export function clearAdminToken(): void {
   cachedAdminToken = null;
 }
 
+const DEFAULT_REMOTE_API_BASE_URL = 'https://www.fungis.site/get_geo_pg';
+
 export function getRemoteApiBaseUrl(): string {
   const raw = (import.meta.env.VITE_API_BASE_URL || '').trim();
-  if (!raw) return '';
+  if (!raw) return DEFAULT_REMOTE_API_BASE_URL;
   try {
     const parsed = new URL(raw);
     if (parsed.protocol !== 'https:' && parsed.protocol !== 'http:') {
       return '';
+    }
+    // Compatibility guard: Tomcat context path on fungis.site is /get_geo_pg
+    if (
+      (parsed.hostname === 'www.fungis.site' || parsed.hostname === 'fungis.site') &&
+      (parsed.pathname === '' || parsed.pathname === '/')
+    ) {
+      return `${parsed.origin}/get_geo_pg`;
     }
     return raw.replace(/\/+$/, '');
   } catch {
@@ -185,14 +194,24 @@ export async function checkRemoteStorageStatus(): Promise<RemoteStorageStatus> {
   }
 
   const controller = new AbortController();
-  const timer = window.setTimeout(() => controller.abort(), 8000);
+  const timer = window.setTimeout(() => controller.abort(), 15000);
 
   try {
-    const res = await fetch(`${baseUrl}/api/glb-storage/health`, {
+    const res = await fetch(`${baseUrl}/api/glb-storage/health?_t=${Date.now()}`, {
       method: 'GET',
-      cache: 'no-store',
       signal: controller.signal,
     });
+    const contentType = (res.headers.get('content-type') || '').toLowerCase();
+    if (!contentType.includes('application/json')) {
+      return {
+        configured: true,
+        connected: false,
+        baseUrl,
+        host,
+        authRequired: true,
+        error: '服务端返回了非 JSON 响应，请检查 VITE_API_BASE_URL 路径前缀是否正确',
+      };
+    }
     const body = (await res.json().catch(() => ({}))) as {
       ok?: boolean;
       authRequired?: boolean;
@@ -310,12 +329,15 @@ export async function fetchAssetCatalog(): Promise<AssetCatalogResponse> {
   }
 
   try {
-    const response = await fetch(`${baseUrl}/api/glb-storage/assets`, {
+    const response = await fetch(`${baseUrl}/api/glb-storage/assets?_t=${Date.now()}`, {
       method: 'GET',
-      cache: 'no-store',
     });
     if (!response.ok) {
       throw new Error(`云端资产目录请求失败（HTTP ${response.status}）`);
+    }
+    const contentType = (response.headers.get('content-type') || '').toLowerCase();
+    if (!contentType.includes('application/json')) {
+      throw new Error('云端资产目录返回了非 JSON 响应，请检查 VITE_API_BASE_URL 路径前缀');
     }
     const data = (await response.json()) as {
       models?: RemoteAssetRaw[];
@@ -551,7 +573,6 @@ async function fetchRangeChunkWithRetry(
       const res = await fetch(url, {
         method: 'GET',
         headers: { Range: `bytes=${start}-${end}` },
-        cache: 'no-store',
         signal,
       });
       if (res.status !== 206 && res.status !== 200) {
@@ -625,7 +646,7 @@ async function downloadStreamingSingle(
   signal?: AbortSignal,
   onProgress?: (info: DownloadProgressInfo) => void
 ): Promise<ArrayBuffer> {
-  const res = await fetch(url, { cache: 'no-store', signal });
+  const res = await fetch(url, { signal });
   if (!res.ok) {
     const errBody = (await res.json().catch(() => ({}))) as { error?: string };
     throw new Error(errBody.error || `加载资产失败（HTTP ${res.status}）`);

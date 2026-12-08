@@ -313,12 +313,12 @@ export default function AssetImportModal({
               {checkingServer ? (
                 <span className="text-slate-400">正在检测 Spring Boot 云服务器连接…</span>
               ) : serverStatus?.connected ? (
-                <span className="truncate text-emerald-300">
-                  云服务器已连接 · {serverStatus.host}
+                <span className="truncate text-emerald-300" title={serverStatus.baseUrl}>
+                  云服务器已连接 · {serverStatus.baseUrl.replace(/^https?:\/\//, '')}
                 </span>
               ) : serverStatus?.configured ? (
-                <span className="truncate text-amber-300">
-                  无法连接 {serverStatus.host} · {serverStatus.error}
+                <span className="truncate text-amber-300" title={serverStatus.baseUrl}>
+                  无法连接 {serverStatus.baseUrl.replace(/^https?:\/\//, '')} · {serverStatus.error}
                 </span>
               ) : (
                 <span className="truncate text-amber-300">
