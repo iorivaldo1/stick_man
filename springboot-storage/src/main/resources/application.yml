@@ -1,0 +1,26 @@
+server:
+  port: ${PORT:8080}
+
+spring:
+  application:
+    name: cubebox-glb-storage
+  servlet:
+    multipart:
+      max-file-size: 16MB
+      max-request-size: 16MB
+
+glb:
+  storage:
+    # 云服务器持久化存储目录（建议挂载到独立数据盘）
+    root-dir: ${GLB_STORAGE_DIR:/data/cubebox-assets}
+    # 管理员上传/删除口令（强烈建议通过服务器环境变量 GLB_STORAGE_TOKEN 注入）
+    api-token: ${GLB_STORAGE_TOKEN:}
+    # 单文件最大限制（默认 500 MB）
+    max-file-bytes: 524288000
+    # 单个分片最大限制（默认 8 MB，前端按 4 MB 切片）
+    max-chunk-bytes: 8388608
+    # 并发上传会话上限与超时清理（分钟）
+    max-concurrent-uploads: 20
+    session-ttl-minutes: 30
+    # 允许跨域的前端域名列表（逗号分隔，生产建议替换为你的前端域名）
+    allowed-origins: ${GLB_ALLOWED_ORIGINS:*}

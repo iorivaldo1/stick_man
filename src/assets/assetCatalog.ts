@@ -1,16 +1,16 @@
+import { BUILTIN_ANIMATIONS, BUILTIN_MODELS } from 'virtual:builtin-assets';
 import { getCachedGlb, putCachedGlb } from './assetCache';
 
 export type AssetCategory = 'models' | 'animations';
-export type AssetSource = 'local' | 'gdrive';
+export type AssetSource = 'local' | 'remote';
 
 export interface ModelAsset {
   id: string;
   name: string;
   url: string;
   updatedAt?: number;
-  source?: AssetSource;
+  source: AssetSource;
   sizeBytes?: number;
-  driveFileId?: string;
 }
 
 export interface AnimationAsset {
@@ -18,14 +18,23 @@ export interface AnimationAsset {
   name: string;
   url: string;
   updatedAt?: number;
-  source?: AssetSource;
+  source: AssetSource;
   sizeBytes?: number;
-  driveFileId?: string;
 }
 
 export interface AssetCatalogResponse {
   models: ModelAsset[];
   animations: AnimationAsset[];
+  remoteError?: string | null;
+}
+
+export interface RemoteStorageStatus {
+  configured: boolean;
+  connected: boolean;
+  baseUrl: string;
+  host: string | null;
+  authRequired: boolean;
+  error?: string;
 }
 
 export interface UploadSplitResponse {
@@ -53,55 +62,88 @@ export interface DownloadProgressInfo {
   percent: number | null;
 }
 
-export interface DriveInspectResult {
-  fileId: string;
-  fileName: string | null;
-  suggestedName: string;
-  sizeBytes: number | null;
-  supportsRange: boolean;
-  isValidGlb: boolean;
-}
-
-export interface RegisterDriveResponse {
-  registered: {
-    category: AssetCategory;
-    name: string;
-    driveFileId: string;
-  };
-  catalog: AssetCatalogResponse;
-}
-
 export interface DeleteAssetResponse {
   deleted: {
     type: AssetCategory;
     name: string;
-    source?: AssetSource;
   };
   catalog: AssetCatalogResponse;
 }
 
-const UPLOAD_CHUNK_BYTES = 4 * 1024 * 1024; // 4 MB chunks safely stay far below 20-32MB gateways
-const DOWNLOAD_CHUNK_BYTES = 4 * 1024 * 1024; // 4 MB HTTP Range chunks for large models
-const CHUNKED_DOWNLOAD_THRESHOLD = 6 * 1024 * 1024; // Stream via Range chunks above 6 MB
+interface RemoteAssetRaw {
+  name: string;
+  sizeBytes?: number;
+  updatedAt?: number;
+}
+
+const UPLOAD_CHUNK_BYTES = 4 * 1024 * 1024; // 4 MB chunks stay well under typical Nginx limits
+const DOWNLOAD_CHUNK_BYTES = 4 * 1024 * 1024; // 4 MB HTTP Range chunks
+const CHUNKED_DOWNLOAD_THRESHOLD = 6 * 1024 * 1024; // Switch to Range chunking above 6 MB
 const GLB_MAGIC_UINT32 = 0x46546c67; // "glTF" little-endian
 
-export const MODEL_ASSETS: ModelAsset[] = [
+// In-memory-only admin write token (never persisted to localStorage or source code)
+let cachedAdminToken: string | null = null;
+
+export function getAdminToken(): string | null {
+  return cachedAdminToken;
+}
+
+export function setAdminToken(token: string | null): void {
+  const trimmed = token?.trim() || '';
+  cachedAdminToken = trimmed ? trimmed : null;
+}
+
+export function clearAdminToken(): void {
+  cachedAdminToken = null;
+}
+
+export function getRemoteApiBaseUrl(): string {
+  const raw = (import.meta.env.VITE_API_BASE_URL || '').trim();
+  if (!raw) return '';
+  try {
+    const parsed = new URL(raw);
+    if (parsed.protocol !== 'https:' && parsed.protocol !== 'http:') {
+      return '';
+    }
+    return raw.replace(/\/+$/, '');
+  } catch {
+    return '';
+  }
+}
+
+export function getRemoteApiHost(): string | null {
+  const base = getRemoteApiBaseUrl();
+  if (!base) return null;
+  try {
+    return new URL(base).host;
+  } catch {
+    return null;
+  }
+}
+
+const FALLBACK_MODELS: ModelAsset[] = [
   {
-    id: 'y_bot',
+    id: 'local_y_bot',
     name: 'y_bot',
     url: '/models/y_bot.glb',
     source: 'local',
   },
 ];
 
-export const ANIMATION_ASSETS: AnimationAsset[] = [
+const FALLBACK_ANIMATIONS: AnimationAsset[] = [
   {
-    id: 'street_dance',
+    id: 'local_街舞',
     name: '街舞',
     url: encodeURI('/animations/街舞.glb'),
     source: 'local',
   },
 ];
+
+export const MODEL_ASSETS: ModelAsset[] =
+  BUILTIN_MODELS.length > 0 ? BUILTIN_MODELS : FALLBACK_MODELS;
+
+export const ANIMATION_ASSETS: AnimationAsset[] =
+  BUILTIN_ANIMATIONS.length > 0 ? BUILTIN_ANIMATIONS : FALLBACK_ANIMATIONS;
 
 export function formatFileSize(bytes?: number | null): string {
   if (typeof bytes !== 'number' || !Number.isFinite(bytes) || bytes < 0) {
@@ -119,19 +161,192 @@ function hasValidGlbMagic(buffer: ArrayBuffer): boolean {
   return view.getUint32(0, true) === GLB_MAGIC_UINT32;
 }
 
-export async function fetchAssetCatalog(): Promise<AssetCatalogResponse> {
-  const response = await fetch('/api/assets', { cache: 'no-store' });
-  if (!response.ok) {
-    throw new Error('读取项目资产清单失败');
+function buildAuthHeaders(extra?: Record<string, string>): Record<string, string> {
+  const headers: Record<string, string> = { ...(extra || {}) };
+  if (cachedAdminToken) {
+    headers.Authorization = `Bearer ${cachedAdminToken}`;
   }
-  const data = (await response.json()) as AssetCatalogResponse;
-  return {
-    models: Array.isArray(data.models) && data.models.length > 0 ? data.models : MODEL_ASSETS,
-    animations:
-      Array.isArray(data.animations) && data.animations.length > 0
-        ? data.animations
-        : ANIMATION_ASSETS,
-  };
+  return headers;
+}
+
+export async function checkRemoteStorageStatus(): Promise<RemoteStorageStatus> {
+  const baseUrl = getRemoteApiBaseUrl();
+  const host = getRemoteApiHost();
+
+  if (!baseUrl) {
+    return {
+      configured: false,
+      connected: false,
+      baseUrl: '',
+      host: null,
+      authRequired: false,
+      error: '尚未配置 VITE_API_BASE_URL 环境变量',
+    };
+  }
+
+  const controller = new AbortController();
+  const timer = window.setTimeout(() => controller.abort(), 8000);
+
+  try {
+    const res = await fetch(`${baseUrl}/api/glb-storage/health`, {
+      method: 'GET',
+      cache: 'no-store',
+      signal: controller.signal,
+    });
+    const body = (await res.json().catch(() => ({}))) as {
+      ok?: boolean;
+      authRequired?: boolean;
+      error?: string;
+    };
+    if (!res.ok || body.ok === false) {
+      return {
+        configured: true,
+        connected: false,
+        baseUrl,
+        host,
+        authRequired: Boolean(body.authRequired),
+        error: body.error || `云服务器返回 HTTP ${res.status}`,
+      };
+    }
+    return {
+      configured: true,
+      connected: true,
+      baseUrl,
+      host,
+      authRequired: body.authRequired !== false,
+    };
+  } catch (err) {
+    const msg =
+      (err as Error)?.name === 'AbortError'
+        ? '连接云服务器超时，请检查服务是否已启动'
+        : '无法连接到 Spring Boot 云服务器，请检查域名、HTTPS 与 CORS 配置';
+    return {
+      configured: true,
+      connected: false,
+      baseUrl,
+      host,
+      authRequired: true,
+      error: msg,
+    };
+  } finally {
+    window.clearTimeout(timer);
+  }
+}
+
+export async function verifyAdminToken(token: string): Promise<void> {
+  const baseUrl = getRemoteApiBaseUrl();
+  if (!baseUrl) {
+    throw new Error('请先配置 VITE_API_BASE_URL 指向你的 Spring Boot 云服务器');
+  }
+  const trimmed = token.trim();
+  if (!trimmed) {
+    throw new Error('请输入管理员上传口令');
+  }
+
+  const res = await fetch(`${baseUrl}/api/glb-storage/auth/verify`, {
+    method: 'POST',
+    headers: {
+      Authorization: `Bearer ${trimmed}`,
+    },
+  });
+
+  if (res.status === 401 || res.status === 403) {
+    throw new Error('管理员口令不正确，请检查 Spring Boot 中的 GLB_STORAGE_TOKEN 配置');
+  }
+  if (!res.ok) {
+    const body = (await res.json().catch(() => ({}))) as { error?: string };
+    throw new Error(body.error || `口令校验失败（HTTP ${res.status}）`);
+  }
+
+  cachedAdminToken = trimmed;
+}
+
+function mergeWithRemoteCategory(
+  builtins: ModelAsset[],
+  remotes: RemoteAssetRaw[],
+  category: AssetCategory,
+  baseUrl: string,
+  pinnedFirstName: string
+): ModelAsset[] {
+  const remoteMapped: ModelAsset[] = remotes
+    .filter((item) => item && typeof item.name === 'string' && item.name.trim().length > 0)
+    .map((item) => {
+      const updatedAt = typeof item.updatedAt === 'number' ? item.updatedAt : Date.now();
+      return {
+        id: `remote_${category}_${item.name}`,
+        name: item.name,
+        url: `${baseUrl}/api/glb-storage/files/${category}/${encodeURIComponent(item.name)}?v=${updatedAt}`,
+        updatedAt,
+        source: 'remote',
+        sizeBytes: typeof item.sizeBytes === 'number' ? item.sizeBytes : undefined,
+      };
+    });
+
+  // Remote assets take precedence if a user uploaded an asset with the same name
+  const remoteNames = new Set(remoteMapped.map((item) => item.name));
+  const combined: ModelAsset[] = [
+    ...builtins.filter((b) => !remoteNames.has(b.name)),
+    ...remoteMapped,
+  ];
+
+  combined.sort((a, b) => {
+    if (a.name === pinnedFirstName && b.name !== pinnedFirstName) return -1;
+    if (b.name === pinnedFirstName && a.name !== pinnedFirstName) return 1;
+    if (a.source !== b.source) return a.source === 'remote' ? -1 : 1;
+    return a.name.localeCompare(b.name, 'zh-CN');
+  });
+
+  return combined;
+}
+
+export async function fetchAssetCatalog(): Promise<AssetCatalogResponse> {
+  const baseUrl = getRemoteApiBaseUrl();
+  if (!baseUrl) {
+    return {
+      models: MODEL_ASSETS,
+      animations: ANIMATION_ASSETS,
+      remoteError: null,
+    };
+  }
+
+  try {
+    const response = await fetch(`${baseUrl}/api/glb-storage/assets`, {
+      method: 'GET',
+      cache: 'no-store',
+    });
+    if (!response.ok) {
+      throw new Error(`云端资产目录请求失败（HTTP ${response.status}）`);
+    }
+    const data = (await response.json()) as {
+      models?: RemoteAssetRaw[];
+      animations?: RemoteAssetRaw[];
+    };
+
+    return {
+      models: mergeWithRemoteCategory(
+        MODEL_ASSETS,
+        Array.isArray(data.models) ? data.models : [],
+        'models',
+        baseUrl,
+        'y_bot'
+      ),
+      animations: mergeWithRemoteCategory(
+        ANIMATION_ASSETS,
+        Array.isArray(data.animations) ? data.animations : [],
+        'animations',
+        baseUrl,
+        '街舞'
+      ),
+      remoteError: null,
+    };
+  } catch (err) {
+    const msg = err instanceof Error ? err.message : '读取云服务器资产列表失败';
+    return {
+      models: MODEL_ASSETS,
+      animations: ANIMATION_ASSETS,
+      remoteError: msg,
+    };
+  }
 }
 
 async function uploadSingleGlbChunked(
@@ -140,13 +355,18 @@ async function uploadSingleGlbChunked(
   blob: Blob,
   label: string,
   onProgress?: (info: UploadProgressInfo) => void
-): Promise<AssetCatalogResponse> {
+): Promise<void> {
+  const baseUrl = getRemoteApiBaseUrl();
+  if (!baseUrl) {
+    throw new Error('尚未配置 Spring Boot 云服务器地址（VITE_API_BASE_URL），无法上传大文件');
+  }
+
   const totalBytes = blob.size;
   const totalChunks = Math.max(1, Math.ceil(totalBytes / UPLOAD_CHUNK_BYTES));
 
-  const initRes = await fetch('/api/assets/upload/init', {
+  const initRes = await fetch(`${baseUrl}/api/glb-storage/upload/init`, {
     method: 'POST',
-    headers: { 'Content-Type': 'application/json' },
+    headers: buildAuthHeaders({ 'Content-Type': 'application/json' }),
     body: JSON.stringify({
       category,
       name,
@@ -155,12 +375,17 @@ async function uploadSingleGlbChunked(
     }),
   });
 
+  if (initRes.status === 401 || initRes.status === 403) {
+    clearAdminToken();
+    throw new Error('管理员口令未验证或已失效，请重新验证后再上传');
+  }
+
   const initBody = (await initRes.json().catch(() => ({}))) as {
     uploadId?: string;
     error?: string;
   };
   if (!initRes.ok || !initBody.uploadId) {
-    throw new Error(initBody.error || '初始化大文件分片上传失败');
+    throw new Error(initBody.error || '初始化云端分片上传失败');
   }
 
   const uploadId = initBody.uploadId;
@@ -178,19 +403,23 @@ async function uploadSingleGlbChunked(
 
       while (attempt < 3 && !chunkOk) {
         attempt++;
-        const chunkRes = await fetch('/api/assets/upload/chunk', {
+        const chunkRes = await fetch(`${baseUrl}/api/glb-storage/upload/chunk`, {
           method: 'POST',
-          headers: {
+          headers: buildAuthHeaders({
             'Content-Type': 'application/octet-stream',
             'X-Upload-Id': uploadId,
             'X-Chunk-Index': String(index),
-          },
+          }),
           body: chunkBlob,
         });
 
         if (chunkRes.ok) {
           chunkOk = true;
         } else {
+          if (chunkRes.status === 401 || chunkRes.status === 403) {
+            clearAdminToken();
+            throw new Error('管理员口令失效，上传已中止');
+          }
           const errBody = (await chunkRes.json().catch(() => ({}))) as { error?: string };
           lastError = errBody.error || `上传分片 ${index + 1}/${totalChunks} 失败`;
           if (chunkRes.status >= 400 && chunkRes.status < 500) {
@@ -214,23 +443,21 @@ async function uploadSingleGlbChunked(
       });
     }
 
-    const completeRes = await fetch('/api/assets/upload/complete', {
+    const completeRes = await fetch(`${baseUrl}/api/glb-storage/upload/complete`, {
       method: 'POST',
-      headers: { 'Content-Type': 'application/json' },
+      headers: buildAuthHeaders({ 'Content-Type': 'application/json' }),
       body: JSON.stringify({ uploadId }),
     });
     const completeBody = (await completeRes.json().catch(() => ({}))) as {
-      catalog?: AssetCatalogResponse;
       error?: string;
     };
-    if (!completeRes.ok || !completeBody.catalog) {
-      throw new Error(completeBody.error || '合并保存上传文件失败');
+    if (!completeRes.ok) {
+      throw new Error(completeBody.error || '云服务器合并保存文件失败');
     }
-    return completeBody.catalog;
   } catch (err) {
-    await fetch('/api/assets/upload/abort', {
+    await fetch(`${baseUrl}/api/glb-storage/upload/abort`, {
       method: 'POST',
-      headers: { 'Content-Type': 'application/json' },
+      headers: buildAuthHeaders({ 'Content-Type': 'application/json' }),
       body: JSON.stringify({ uploadId }),
     }).catch(() => {});
     throw err;
@@ -247,10 +474,9 @@ export async function uploadSplitAssets(
   onProgress?: (info: UploadProgressInfo) => void
 ): Promise<UploadSplitResponse> {
   const saved: { model?: string; animation?: string } = {};
-  let latestCatalog: AssetCatalogResponse | null = null;
 
   if (payload.modelGlb && payload.modelName) {
-    latestCatalog = await uploadSingleGlbChunked(
+    await uploadSingleGlbChunked(
       'models',
       payload.modelName,
       payload.modelGlb,
@@ -261,7 +487,7 @@ export async function uploadSplitAssets(
   }
 
   if (payload.animationGlb && payload.animationName) {
-    latestCatalog = await uploadSingleGlbChunked(
+    await uploadSingleGlbChunked(
       'animations',
       payload.animationName,
       payload.animationGlb,
@@ -271,64 +497,43 @@ export async function uploadSplitAssets(
     saved.animation = payload.animationName;
   }
 
-  if (!latestCatalog) {
+  if (!saved.model && !saved.animation) {
     throw new Error('请至少上传一个模型或动作 GLB 文件');
   }
 
-  return { saved, catalog: latestCatalog };
+  const catalog = await fetchAssetCatalog();
+  return { saved, catalog };
 }
 
-export async function inspectDriveLink(urlOrId: string): Promise<DriveInspectResult> {
-  const response = await fetch('/api/drive/inspect', {
-    method: 'POST',
-    headers: { 'Content-Type': 'application/json' },
-    body: JSON.stringify({ urlOrId }),
-  });
-  const body = (await response.json().catch(() => ({}))) as Partial<DriveInspectResult> & {
-    error?: string;
-  };
-  if (!response.ok || !body.fileId) {
-    throw new Error(body.error || '检测 Google 网盘链接失败，请检查分享权限');
-  }
-  return body as DriveInspectResult;
-}
-
-export async function registerDriveAsset(payload: {
-  urlOrId: string;
-  category: AssetCategory;
-  name: string;
-}): Promise<RegisterDriveResponse> {
-  const response = await fetch('/api/drive/register', {
-    method: 'POST',
-    headers: { 'Content-Type': 'application/json' },
-    body: JSON.stringify(payload),
-  });
-  const body = (await response.json().catch(() => ({}))) as Partial<RegisterDriveResponse> & {
-    error?: string;
-  };
-  if (!response.ok || !body.catalog || !body.registered) {
-    throw new Error(body.error || '添加网盘资产失败，请稍后重试');
-  }
-  return body as RegisterDriveResponse;
-}
-
-export async function deleteProjectAsset(
+export async function deleteRemoteAsset(
   type: AssetCategory,
-  name: string,
-  source?: AssetSource
+  name: string
 ): Promise<DeleteAssetResponse> {
-  const query = source ? `?source=${encodeURIComponent(source)}` : '';
-  const response = await fetch(
-    `/api/assets/${encodeURIComponent(type)}/${encodeURIComponent(name)}${query}`,
-    { method: 'DELETE' }
-  );
-  const body = (await response.json().catch(() => ({}))) as Partial<DeleteAssetResponse> & {
-    error?: string;
-  };
-  if (!response.ok || !body.catalog) {
-    throw new Error(body.error || '删除失败，请稍后重试');
+  const baseUrl = getRemoteApiBaseUrl();
+  if (!baseUrl) {
+    throw new Error('未配置云服务器地址，无法删除云端资产');
   }
-  return body as DeleteAssetResponse;
+
+  const response = await fetch(
+    `${baseUrl}/api/glb-storage/files/${encodeURIComponent(type)}/${encodeURIComponent(name)}`,
+    {
+      method: 'DELETE',
+      headers: buildAuthHeaders(),
+    }
+  );
+
+  if (response.status === 401 || response.status === 403) {
+    clearAdminToken();
+    throw new Error('删除云端文件需要验证管理员口令');
+  }
+
+  const body = (await response.json().catch(() => ({}))) as { error?: string };
+  if (!response.ok) {
+    throw new Error(body.error || '删除云服务器文件失败，请稍后重试');
+  }
+
+  const catalog = await fetchAssetCatalog();
+  return { deleted: { type, name }, catalog };
 }
 
 async function fetchRangeChunkWithRetry(
@@ -391,7 +596,6 @@ async function downloadInRangeChunks(
     }
 
     const expectedLen = end - offset + 1;
-    // Handle case where upstream returned full 200 instead of 206
     if (offset === 0 && chunk.byteLength === totalBytes) {
       assembled.set(chunk, 0);
       offset = totalBytes;
@@ -468,52 +672,27 @@ async function downloadStreamingSingle(
 }
 
 export async function loadGlbBinaryWithCache(
-  asset: Pick<ModelAsset, 'name' | 'url' | 'source' | 'sizeBytes' | 'driveFileId'>,
+  asset: Pick<ModelAsset, 'name' | 'url' | 'source' | 'sizeBytes'>,
   options?: {
     signal?: AbortSignal;
     onProgress?: (info: DownloadProgressInfo) => void;
   }
 ): Promise<{ buffer: ArrayBuffer; fromCache: boolean }> {
-  const source: AssetSource = asset.source === 'gdrive' ? 'gdrive' : 'local';
   const cached = await getCachedGlb(asset.url);
   if (cached && hasValidGlbMagic(cached)) {
     return { buffer: cached, fromCache: true };
   }
 
-  let totalBytes: number | null =
+  const totalBytes =
     typeof asset.sizeBytes === 'number' && asset.sizeBytes > 0 ? asset.sizeBytes : null;
-  let supportsRange = source === 'local';
-
-  if (source === 'gdrive' && asset.driveFileId) {
-    const metaRes = await fetch(`/api/drive/meta/${encodeURIComponent(asset.driveFileId)}`, {
-      cache: 'no-store',
-      signal: options?.signal,
-    });
-    const meta = (await metaRes.json().catch(() => ({}))) as {
-      sizeBytes?: number | null;
-      supportsRange?: boolean;
-      isValidGlb?: boolean;
-      error?: string;
-    };
-    if (!metaRes.ok) {
-      throw new Error(meta.error || '无法读取 Google 网盘模型元数据');
-    }
-    if (meta.isValidGlb === false) {
-      throw new Error('该网盘文件不是有效的 .glb 模型文件');
-    }
-    if (typeof meta.sizeBytes === 'number' && meta.sizeBytes > 0) {
-      totalBytes = meta.sizeBytes;
-    }
-    supportsRange = Boolean(meta.supportsRange);
-  }
 
   let buffer: ArrayBuffer;
-  if (supportsRange && totalBytes !== null && totalBytes > CHUNKED_DOWNLOAD_THRESHOLD) {
+  if (totalBytes !== null && totalBytes > CHUNKED_DOWNLOAD_THRESHOLD) {
     buffer = await downloadInRangeChunks(
       asset.url,
       totalBytes,
       asset.name,
-      source,
+      asset.source,
       options?.signal,
       options?.onProgress
     );
@@ -522,7 +701,7 @@ export async function loadGlbBinaryWithCache(
       asset.url,
       totalBytes,
       asset.name,
-      source,
+      asset.source,
       options?.signal,
       options?.onProgress
     );
@@ -532,7 +711,6 @@ export async function loadGlbBinaryWithCache(
     throw new Error(`资产「${asset.name}」不是有效的二进制 GLB 文件`);
   }
 
-  // Persist into IndexedDB in the background so subsequent switches are near-instant
   void putCachedGlb(asset.url, buffer);
 
   return { buffer, fromCache: false };

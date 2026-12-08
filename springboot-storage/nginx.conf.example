@@ -1,0 +1,22 @@
+# 场景 A：将 glb-storage.war 放入 Tomcat webapps/（访问前缀为 /glb-storage）
+# 前端 VITE_API_BASE_URL 填写：https://你的域名/glb-storage
+location /glb-storage/api/glb-storage/ {
+    proxy_pass http://127.0.0.1:8080/glb-storage/api/glb-storage/;
+    proxy_http_version 1.1;
+
+    proxy_set_header Host $host;
+    proxy_set_header X-Real-IP $remote_addr;
+    proxy_set_header X-Forwarded-For $proxy_add_x_forwarded_for;
+    proxy_set_header X-Forwarded-Proto $scheme;
+
+    # 前端按 4 MB 分片上传，单次请求上限设为 10m 即可轻松支持 500 MB 模型
+    client_max_body_size 10m;
+
+    # 关闭代理缓冲，确保 4 MB 分片上传与 HTTP 206 Range 流式下载低延迟、低内存
+    proxy_request_buffering off;
+    proxy_buffering off;
+    proxy_read_timeout 120s;
+    proxy_send_timeout 120s;
+}
+
+# 场景 B：如果是合并到你现有 ROOT.war 或已有上下文路径中，将上方路径前缀替换为对应上下文即可

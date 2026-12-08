@@ -3,19 +3,16 @@ import { deleteCachedGlb } from './assets/assetCache';
 import {
   ANIMATION_ASSETS,
   MODEL_ASSETS,
-  deleteProjectAsset,
+  deleteRemoteAsset,
   fetchAssetCatalog,
-  registerDriveAsset,
   uploadSplitAssets,
   type AnimationAsset,
   type AssetCategory,
-  type AssetSource,
   type DownloadProgressInfo,
   type ModelAsset,
   type UploadProgressInfo,
 } from './assets/assetCatalog';
 import AssetImportModal, {
-  type RegisterDrivePayload,
   type UploadedAssetsPayload,
 } from './components/AssetImportModal';
 import AssetManagerModal from './components/AssetManagerModal';
@@ -96,16 +93,19 @@ export default function App() {
     []
   );
 
-  // Sync live project catalog (local + registered Google Drive links) on initial load
+  // Merge built-in demo assets with Spring Boot cloud server catalog on load
   useEffect(() => {
     let cancelled = false;
     fetchAssetCatalog()
       .then((catalog) => {
         if (cancelled) return;
         applyRefreshedCatalog(catalog.models, catalog.animations, { preserveCurrentUrl: true });
+        if (catalog.remoteError) {
+          showHint(`云服务器暂不可达，已加载内置演示资产`);
+        }
       })
       .catch((err) => {
-        console.warn('Could not fetch live asset catalog, using defaults:', err);
+        console.warn('Could not fetch remote catalog, using built-in defaults:', err);
       });
 
     return () => {
@@ -114,11 +114,11 @@ export default function App() {
         window.clearTimeout(hintTimerRef.current);
       }
     };
-  }, [applyRefreshedCatalog]);
+  }, [applyRefreshedCatalog, showHint]);
 
   const handleCycleModel = useCallback(() => {
     if (models.length <= 1) {
-      showHint('当前仅有 1 个模型，可点击「添加资产」上传或挂载 Google 网盘模型');
+      showHint('当前仅有 1 个模型，可点击「添加资产」上传至云服务器');
       return;
     }
     setModelIndex((prev) => (prev + 1) % models.length);
@@ -127,13 +127,13 @@ export default function App() {
   const handleCycleAnimation = useCallback(() => {
     if (animations.length <= 1) {
       setReplayTick((prev) => prev + 1);
-      showHint(`当前仅有「${activeAnimation.name}」动作，已重播；可点击「添加资产」导入新动作`);
+      showHint(`当前仅有「${activeAnimation.name}」动作，已重播；可点击「添加资产」上传新动作`);
       return;
     }
     setAnimationIndex((prev) => (prev + 1) % animations.length);
   }, [animations.length, activeAnimation.name, showHint]);
 
-  const handleSubmitLocalUpload = useCallback(
+  const handleSubmitCloudUpload = useCallback(
     async (
       payload: UploadedAssetsPayload,
       onProgress: (info: UploadProgressInfo) => void
@@ -154,39 +154,20 @@ export default function App() {
       const parts: string[] = [];
       if (response.saved.model) parts.push(`模型 ${response.saved.model}`);
       if (response.saved.animation) parts.push(`动作 ${response.saved.animation}`);
-      showHint(`已分片保存并切换：${parts.join('、')}`);
+      showHint(`已上传至云服务器并切换：${parts.join('、')}`);
     },
     [applyRefreshedCatalog, showHint]
   );
 
-  const handleSubmitDriveRegister = useCallback(
-    async (payload: RegisterDrivePayload) => {
-      const response = await registerDriveAsset(payload);
-      const isModel = response.registered.category === 'models';
-      applyRefreshedCatalog(response.catalog.models, response.catalog.animations, {
-        preserveCurrentUrl: false,
-        selectModelName: isModel ? response.registered.name : undefined,
-        selectAnimationName: !isModel ? response.registered.name : undefined,
-      });
-
-      const label = isModel ? '模型' : '动作';
-      showHint(`已挂载 Google 网盘${label}「${response.registered.name}」，正在分片加载预览`);
-    },
-    [applyRefreshedCatalog, showHint]
-  );
-
-  const handleDeleteAsset = useCallback(
-    async (type: AssetCategory, name: string, source?: AssetSource, url?: string) => {
-      const response = await deleteProjectAsset(type, name, source);
-      if (url) {
-        await deleteCachedGlb(url);
-      }
+  const handleDeleteRemoteAsset = useCallback(
+    async (type: AssetCategory, name: string, url: string) => {
+      const response = await deleteRemoteAsset(type, name);
+      await deleteCachedGlb(url);
       applyRefreshedCatalog(response.catalog.models, response.catalog.animations, {
         preserveCurrentUrl: true,
       });
       const label = type === 'models' ? '模型' : '动作';
-      const action = source === 'gdrive' ? '移除网盘链接' : '删除';
-      showHint(`已${action}${label}「${name}」`);
+      showHint(`已从云服务器删除${label}「${name}」`);
     },
     [applyRefreshedCatalog, showHint]
   );
@@ -223,8 +204,7 @@ export default function App() {
         existingModelNames={models.map((m) => m.name)}
         existingAnimationNames={animations.map((a) => a.name)}
         onClose={() => setImportOpen(false)}
-        onSubmitLocalUpload={handleSubmitLocalUpload}
-        onSubmitDriveRegister={handleSubmitDriveRegister}
+        onSubmitCloudUpload={handleSubmitCloudUpload}
       />
 
       <AssetManagerModal
@@ -236,7 +216,7 @@ export default function App() {
         onClose={() => setManagerOpen(false)}
         onSelectModel={(idx) => setModelIndex(idx)}
         onSelectAnimation={(idx) => setAnimationIndex(idx)}
-        onDeleteAsset={handleDeleteAsset}
+        onDeleteRemoteAsset={handleDeleteRemoteAsset}
       />
     </main>
   );

@@ -4,6 +4,7 @@ import {
   AlertCircle,
   Box,
   Database,
+  KeyRound,
   Loader2,
   Trash2,
   X,
@@ -15,9 +16,10 @@ import {
 } from '../assets/assetCache';
 import {
   formatFileSize,
+  getAdminToken,
+  verifyAdminToken,
   type AnimationAsset,
   type AssetCategory,
-  type AssetSource,
   type ModelAsset,
 } from '../assets/assetCatalog';
 
@@ -30,18 +32,16 @@ interface AssetManagerModalProps {
   onClose: () => void;
   onSelectModel: (index: number) => void;
   onSelectAnimation: (index: number) => void;
-  onDeleteAsset: (
+  onDeleteRemoteAsset: (
     type: AssetCategory,
     name: string,
-    source?: AssetSource,
-    url?: string
+    url: string
   ) => Promise<void>;
 }
 
 interface PendingConfirm {
   type: AssetCategory;
   name: string;
-  source?: AssetSource;
   url: string;
 }
 
@@ -54,11 +54,14 @@ export default function AssetManagerModal({
   onClose,
   onSelectModel,
   onSelectAnimation,
-  onDeleteAsset,
+  onDeleteRemoteAsset,
 }: AssetManagerModalProps) {
   const [confirming, setConfirming] = useState<PendingConfirm | null>(null);
   const [deletingKey, setDeletingKey] = useState<string | null>(null);
   const [errorMessage, setErrorMessage] = useState<string | null>(null);
+  const [needsUnlock, setNeedsUnlock] = useState(false);
+  const [tokenInput, setTokenInput] = useState('');
+  const [verifyingToken, setVerifyingToken] = useState(false);
   const [cacheStats, setCacheStats] = useState<CacheStats>({
     totalBytes: 0,
     entryCount: 0,
@@ -76,6 +79,8 @@ export default function AssetManagerModal({
       setConfirming(null);
       setDeletingKey(null);
       setErrorMessage(null);
+      setNeedsUnlock(false);
+      setTokenInput('');
       return;
     }
 
@@ -97,14 +102,36 @@ export default function AssetManagerModal({
     setDeletingKey(key);
     setErrorMessage(null);
     try {
-      await onDeleteAsset(target.type, target.name, target.source, target.url);
+      await onDeleteRemoteAsset(target.type, target.name, target.url);
       setConfirming(null);
+      setNeedsUnlock(false);
       await refreshCacheStats();
     } catch (err) {
       const msg = err instanceof Error ? err.message : '删除失败，请重试';
       setErrorMessage(msg);
+      if (!getAdminToken()) {
+        setNeedsUnlock(true);
+      }
     } finally {
       setDeletingKey(null);
+    }
+  };
+
+  const handleVerifyInlineToken = async () => {
+    setVerifyingToken(true);
+    setErrorMessage(null);
+    try {
+      await verifyAdminToken(tokenInput);
+      setTokenInput('');
+      setNeedsUnlock(false);
+      if (confirming) {
+        await handleConfirmDelete(confirming);
+      }
+    } catch (err) {
+      const msg = err instanceof Error ? err.message : '口令校验失败';
+      setErrorMessage(msg);
+    } finally {
+      setVerifyingToken(false);
     }
   };
 
@@ -126,8 +153,6 @@ export default function AssetManagerModal({
     onSelect: (index: number) => void,
     icon: 'model' | 'animation'
   ) => {
-    const isLastItem = items.length <= 1;
-
     return (
       <section className="space-y-2.5">
         <div className="flex items-baseline justify-between gap-3">
@@ -140,7 +165,7 @@ export default function AssetManagerModal({
             <h3 className="text-sm font-semibold text-slate-100">{title}</h3>
             <span className="text-xs text-slate-500 tabular-nums">{items.length} 项</span>
           </div>
-          <span className="text-xs text-slate-500">本地目录 · Google 网盘</span>
+          <span className="text-xs text-slate-500">云服务器 · 内置演示</span>
         </div>
 
         <div className="divide-y divide-white/[0.08] rounded-lg border border-white/10 bg-[#10131a]">
@@ -150,7 +175,7 @@ export default function AssetManagerModal({
             const isConfirming =
               confirming?.type === type && confirming?.name === item.name;
             const isDeleting = deletingKey === key;
-            const isDrive = item.source === 'gdrive';
+            const isRemote = item.source === 'remote';
             const isCached = cacheStats.cachedKeys.has(item.url);
 
             return (
@@ -173,7 +198,7 @@ export default function AssetManagerModal({
                     )}
                   </div>
                   <div className="mt-0.5 flex flex-wrap items-center gap-1.5 text-[11px] text-slate-500 tabular-nums">
-                    <span>{isDrive ? 'Google 网盘' : '本地文件'}</span>
+                    <span>{isRemote ? '云服务器' : '内置演示'}</span>
                     {typeof item.sizeBytes === 'number' && item.sizeBytes > 0 && (
                       <>
                         <span aria-hidden="true">·</span>
@@ -201,16 +226,19 @@ export default function AssetManagerModal({
                         {isDeleting ? (
                           <>
                             <Loader2 className="h-3 w-3 animate-spin" aria-hidden="true" />
-                            <span>处理中</span>
+                            <span>删除中</span>
                           </>
                         ) : (
-                          <span>{isDrive ? '确认移除' : '确认删除'}</span>
+                          <span>确认删除</span>
                         )}
                       </button>
                       <button
                         type="button"
                         disabled={Boolean(deletingKey)}
-                        onClick={() => setConfirming(null)}
+                        onClick={() => {
+                          setConfirming(null);
+                          setNeedsUnlock(false);
+                        }}
                         className="min-h-[32px] rounded-md border border-white/10 px-2.5 py-1 text-xs font-medium text-slate-300 transition-colors hover:bg-white/[0.06] disabled:opacity-50 whitespace-nowrap shrink-0 cursor-pointer"
                       >
                         取消
@@ -228,31 +256,26 @@ export default function AssetManagerModal({
                           预览
                         </button>
                       )}
-                      <button
-                        type="button"
-                        disabled={isLastItem || Boolean(deletingKey)}
-                        title={
-                          isLastItem
-                            ? '每个分类至少保留 1 项资产'
-                            : isDrive
-                              ? `从展示台移除网盘链接 ${item.name}（不会删除网盘原文件）`
-                              : `删除 ${item.name}`
-                        }
-                        aria-label={`${isDrive ? '移除' : '删除'}${title} ${item.name}`}
-                        onClick={() => {
-                          setErrorMessage(null);
-                          setConfirming({
-                            type,
-                            name: item.name,
-                            source: item.source,
-                            url: item.url,
-                          });
-                        }}
-                        className="inline-flex min-h-[32px] items-center gap-1 rounded-md px-2.5 py-1 text-xs font-medium text-slate-400 transition-colors hover:bg-red-500/15 hover:text-red-300 disabled:cursor-not-allowed disabled:opacity-35 whitespace-nowrap shrink-0 cursor-pointer"
-                      >
-                        <Trash2 className="h-3.5 w-3.5" aria-hidden="true" />
-                        <span>{isDrive ? '移除' : '删除'}</span>
-                      </button>
+                      {isRemote ? (
+                        <button
+                          type="button"
+                          disabled={Boolean(deletingKey)}
+                          title={`从云服务器删除 ${item.name}`}
+                          aria-label={`删除云端${title} ${item.name}`}
+                          onClick={() => {
+                            setErrorMessage(null);
+                            setConfirming({ type, name: item.name, url: item.url });
+                          }}
+                          className="inline-flex min-h-[32px] items-center gap-1 rounded-md px-2.5 py-1 text-xs font-medium text-slate-400 transition-colors hover:bg-red-500/15 hover:text-red-300 disabled:cursor-not-allowed disabled:opacity-35 whitespace-nowrap shrink-0 cursor-pointer"
+                        >
+                          <Trash2 className="h-3.5 w-3.5" aria-hidden="true" />
+                          <span>删除</span>
+                        </button>
+                      ) : (
+                        <span className="px-2 text-[11px] text-slate-500 whitespace-nowrap shrink-0">
+                          只读
+                        </span>
+                      )}
                     </>
                   )}
                 </div>
@@ -278,10 +301,10 @@ export default function AssetManagerModal({
               id="asset-manager-title"
               className="text-base font-semibold tracking-tight text-slate-100"
             >
-              管理项目资产与缓存
+              管理资产与本地缓存
             </h2>
             <p className="mt-0.5 text-xs text-slate-400">
-              管理本地模型、Google 网盘挂载链接与浏览器离线缓存
+              预览与管理云服务器模型、内置演示资产及浏览器离线缓存
             </p>
           </div>
           <button
@@ -300,6 +323,39 @@ export default function AssetManagerModal({
             <div className="flex items-start gap-2.5 rounded-lg border border-red-400/25 bg-red-500/10 p-3 text-xs text-red-200">
               <AlertCircle className="mt-0.5 h-3.5 w-3.5 shrink-0 text-red-400" aria-hidden="true" />
               <span>{errorMessage}</span>
+            </div>
+          )}
+
+          {needsUnlock && (
+            <div className="space-y-2 rounded-lg border border-white/10 bg-[#0f1218] p-3">
+              <div className="flex items-center gap-1.5 text-xs font-medium text-slate-300">
+                <KeyRound className="h-3.5 w-3.5 text-sky-400 shrink-0" aria-hidden="true" />
+                <span>验证管理员口令以继续删除云端文件</span>
+              </div>
+              <div className="flex gap-2">
+                <input
+                  type="password"
+                  value={tokenInput}
+                  disabled={verifyingToken}
+                  onChange={(e) => setTokenInput(e.target.value)}
+                  onKeyDown={(e) => {
+                    if (e.key === 'Enter') {
+                      e.preventDefault();
+                      void handleVerifyInlineToken();
+                    }
+                  }}
+                  placeholder="输入 Spring Boot 的 GLB_STORAGE_TOKEN"
+                  className="flex-1 min-w-0 rounded-lg border border-white/15 bg-[#14171f] px-3 py-1.5 text-xs text-slate-100 placeholder:text-slate-500 focus:border-sky-400 focus:outline-none focus:ring-2 focus:ring-sky-400/30"
+                />
+                <button
+                  type="button"
+                  disabled={verifyingToken || !tokenInput.trim()}
+                  onClick={() => void handleVerifyInlineToken()}
+                  className="inline-flex min-h-[34px] items-center rounded-lg bg-sky-400 px-3 py-1.5 text-xs font-semibold text-slate-950 transition-colors hover:bg-sky-300 disabled:opacity-45 whitespace-nowrap shrink-0 cursor-pointer"
+                >
+                  {verifyingToken ? '验证中…' : '验证并删除'}
+                </button>
+              </div>
             </div>
           )}
 

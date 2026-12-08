@@ -34,6 +34,11 @@ node_modules/
 dist/
 dist-ssr/
 *.local
+.env
+
+# Spring Boot 子项目构建产物与本地数据目录
+springboot-storage/target/
+springboot-storage/data/
 
 # 编辑器（可选，如不需要提交本地 IDE 配置）
 .vscode/

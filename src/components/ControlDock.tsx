@@ -45,7 +45,7 @@ export default function ControlDock({
               加载 {downloadProgress.assetName}
             </span>
             <span className="text-slate-400 tabular-nums shrink-0">
-              {downloadProgress.source === 'gdrive' ? 'Google 网盘' : '本地'}
+              {downloadProgress.source === 'remote' ? '云服务器' : '内置演示'}
               {downloadProgress.percent !== null ? ` · ${downloadProgress.percent}%` : ''}
             </span>
           </div>
