@@ -1,17 +1,25 @@
 import { useCallback, useEffect, useRef, useState } from 'react';
+import { deleteCachedGlb } from './assets/assetCache';
 import {
   ANIMATION_ASSETS,
   MODEL_ASSETS,
   deleteProjectAsset,
   fetchAssetCatalog,
+  registerDriveAsset,
   uploadSplitAssets,
   type AnimationAsset,
   type AssetCategory,
+  type AssetSource,
+  type DownloadProgressInfo,
   type ModelAsset,
+  type UploadProgressInfo,
 } from './assets/assetCatalog';
+import AssetImportModal, {
+  type RegisterDrivePayload,
+  type UploadedAssetsPayload,
+} from './components/AssetImportModal';
 import AssetManagerModal from './components/AssetManagerModal';
 import ControlDock from './components/ControlDock';
-import FbxUploadModal, { type UploadedAssetsPayload } from './components/FbxUploadModal';
 import StageViewer from './components/StageViewer';
 
 export default function App() {
@@ -21,9 +29,10 @@ export default function App() {
   const [animationIndex, setAnimationIndex] = useState(0);
   const [replayTick, setReplayTick] = useState(0);
   const [isLoading, setIsLoading] = useState(true);
+  const [downloadProgress, setDownloadProgress] = useState<DownloadProgressInfo | null>(null);
   const [errorMessage, setErrorMessage] = useState<string | null>(null);
   const [hintMessage, setHintMessage] = useState<string | null>(null);
-  const [pendingFbxFile, setPendingFbxFile] = useState<File | null>(null);
+  const [importOpen, setImportOpen] = useState(false);
   const [managerOpen, setManagerOpen] = useState(false);
 
   const hintTimerRef = useRef<number | null>(null);
@@ -43,34 +52,43 @@ export default function App() {
     hintTimerRef.current = window.setTimeout(() => {
       setHintMessage(null);
       hintTimerRef.current = null;
-    }, 3000);
+    }, 3500);
   }, []);
 
-  // Merge refreshed catalog while preserving the currently active model & animation
   const applyRefreshedCatalog = useCallback(
-    (nextModels: ModelAsset[], nextAnimations: AnimationAsset[], preserveCurrentUrl: boolean) => {
+    (
+      nextModels: ModelAsset[],
+      nextAnimations: AnimationAsset[],
+      options?: {
+        preserveCurrentUrl?: boolean;
+        selectModelName?: string;
+        selectAnimationName?: string;
+      }
+    ) => {
+      const preserveCurrentUrl = options?.preserveCurrentUrl ?? true;
+      const targetModelName = options?.selectModelName ?? activeModelNameRef.current;
+      const targetAnimName = options?.selectAnimationName ?? activeAnimNameRef.current;
+
       setModels((prevModels) => {
-        const currentName = activeModelNameRef.current;
-        const prevActive = prevModels.find((m) => m.name === currentName);
+        const prevActive = prevModels.find((m) => m.name === activeModelNameRef.current);
         const merged = nextModels.map((item) =>
           preserveCurrentUrl && prevActive && item.name === prevActive.name
             ? { ...item, url: prevActive.url }
             : item
         );
-        const nextIdx = merged.findIndex((m) => m.name === currentName);
+        const nextIdx = merged.findIndex((m) => m.name === targetModelName);
         setModelIndex(nextIdx >= 0 ? nextIdx : 0);
         return merged;
       });
 
       setAnimations((prevAnims) => {
-        const currentName = activeAnimNameRef.current;
-        const prevActive = prevAnims.find((a) => a.name === currentName);
+        const prevActive = prevAnims.find((a) => a.name === activeAnimNameRef.current);
         const merged = nextAnimations.map((item) =>
           preserveCurrentUrl && prevActive && item.name === prevActive.name
             ? { ...item, url: prevActive.url }
             : item
         );
-        const nextIdx = merged.findIndex((a) => a.name === currentName);
+        const nextIdx = merged.findIndex((a) => a.name === targetAnimName);
         setAnimationIndex(nextIdx >= 0 ? nextIdx : 0);
         return merged;
       });
@@ -78,13 +96,13 @@ export default function App() {
     []
   );
 
-  // Sync live project catalog on initial load
+  // Sync live project catalog (local + registered Google Drive links) on initial load
   useEffect(() => {
     let cancelled = false;
     fetchAssetCatalog()
       .then((catalog) => {
         if (cancelled) return;
-        applyRefreshedCatalog(catalog.models, catalog.animations, true);
+        applyRefreshedCatalog(catalog.models, catalog.animations, { preserveCurrentUrl: true });
       })
       .catch((err) => {
         console.warn('Could not fetch live asset catalog, using defaults:', err);
@@ -100,7 +118,7 @@ export default function App() {
 
   const handleCycleModel = useCallback(() => {
     if (models.length <= 1) {
-      showHint('当前仅有 1 个模型，可点击右侧「上传 FBX」添加新模型');
+      showHint('当前仅有 1 个模型，可点击「添加资产」上传或挂载 Google 网盘模型');
       return;
     }
     setModelIndex((prev) => (prev + 1) % models.length);
@@ -109,52 +127,66 @@ export default function App() {
   const handleCycleAnimation = useCallback(() => {
     if (animations.length <= 1) {
       setReplayTick((prev) => prev + 1);
-      showHint(`当前仅有「${activeAnimation.name}」动作，已重播；可点击「上传 FBX」添加新动作`);
+      showHint(`当前仅有「${activeAnimation.name}」动作，已重播；可点击「添加资产」导入新动作`);
       return;
     }
     setAnimationIndex((prev) => (prev + 1) % animations.length);
   }, [animations.length, activeAnimation.name, showHint]);
 
-  const handleSelectFbxFile = useCallback(
-    (file: File) => {
-      if (!file.name.toLowerCase().endsWith('.fbx')) {
-        showHint('请选择 .fbx 格式的 3D 模型或动作文件');
-        return;
-      }
-      setPendingFbxFile(file);
-    },
-    [showHint]
-  );
-
-  const handleSubmitSplit = useCallback(
-    async (payload: UploadedAssetsPayload) => {
-      const response = await uploadSplitAssets(payload);
+  const handleSubmitLocalUpload = useCallback(
+    async (
+      payload: UploadedAssetsPayload,
+      onProgress: (info: UploadProgressInfo) => void
+    ) => {
+      const response = await uploadSplitAssets(payload, onProgress);
       const savedCurrentModel =
         Boolean(response.saved.model) && response.saved.model === activeModelNameRef.current;
       const savedCurrentAnim =
         Boolean(response.saved.animation) &&
         response.saved.animation === activeAnimNameRef.current;
 
-      applyRefreshedCatalog(
-        response.catalog.models,
-        response.catalog.animations,
-        !savedCurrentModel && !savedCurrentAnim
-      );
+      applyRefreshedCatalog(response.catalog.models, response.catalog.animations, {
+        preserveCurrentUrl: !savedCurrentModel && !savedCurrentAnim,
+        selectModelName: response.saved.model,
+        selectAnimationName: response.saved.animation,
+      });
 
       const parts: string[] = [];
       if (response.saved.model) parts.push(`模型 ${response.saved.model}`);
       if (response.saved.animation) parts.push(`动作 ${response.saved.animation}`);
-      showHint(`已保存到项目：${parts.join('、')}，可点击切换预览`);
+      showHint(`已分片保存并切换：${parts.join('、')}`);
+    },
+    [applyRefreshedCatalog, showHint]
+  );
+
+  const handleSubmitDriveRegister = useCallback(
+    async (payload: RegisterDrivePayload) => {
+      const response = await registerDriveAsset(payload);
+      const isModel = response.registered.category === 'models';
+      applyRefreshedCatalog(response.catalog.models, response.catalog.animations, {
+        preserveCurrentUrl: false,
+        selectModelName: isModel ? response.registered.name : undefined,
+        selectAnimationName: !isModel ? response.registered.name : undefined,
+      });
+
+      const label = isModel ? '模型' : '动作';
+      showHint(`已挂载 Google 网盘${label}「${response.registered.name}」，正在分片加载预览`);
     },
     [applyRefreshedCatalog, showHint]
   );
 
   const handleDeleteAsset = useCallback(
-    async (type: AssetCategory, name: string) => {
-      const response = await deleteProjectAsset(type, name);
-      applyRefreshedCatalog(response.catalog.models, response.catalog.animations, true);
+    async (type: AssetCategory, name: string, source?: AssetSource, url?: string) => {
+      const response = await deleteProjectAsset(type, name, source);
+      if (url) {
+        await deleteCachedGlb(url);
+      }
+      applyRefreshedCatalog(response.catalog.models, response.catalog.animations, {
+        preserveCurrentUrl: true,
+      });
       const label = type === 'models' ? '模型' : '动作';
-      showHint(`已从项目中删除${label}「${name}」`);
+      const action = source === 'gdrive' ? '移除网盘链接' : '删除';
+      showHint(`已${action}${label}「${name}」`);
     },
     [applyRefreshedCatalog, showHint]
   );
@@ -166,6 +198,7 @@ export default function App() {
         animationAsset={activeAnimation}
         replayTick={replayTick}
         onLoadingChange={setIsLoading}
+        onDownloadProgress={setDownloadProgress}
         onError={setErrorMessage}
       />
 
@@ -177,19 +210,21 @@ export default function App() {
         animationIndex={animationIndex}
         animationCount={animations.length}
         isLoading={isLoading}
+        downloadProgress={downloadProgress}
         notice={errorMessage ?? hintMessage}
         onCycleModel={handleCycleModel}
         onCycleAnimation={handleCycleAnimation}
-        onSelectFbxFile={handleSelectFbxFile}
+        onOpenImport={() => setImportOpen(true)}
         onOpenManager={() => setManagerOpen(true)}
       />
 
-      <FbxUploadModal
-        file={pendingFbxFile}
+      <AssetImportModal
+        open={importOpen}
         existingModelNames={models.map((m) => m.name)}
         existingAnimationNames={animations.map((a) => a.name)}
-        onClose={() => setPendingFbxFile(null)}
-        onSubmitSplit={handleSubmitSplit}
+        onClose={() => setImportOpen(false)}
+        onSubmitLocalUpload={handleSubmitLocalUpload}
+        onSubmitDriveRegister={handleSubmitDriveRegister}
       />
 
       <AssetManagerModal

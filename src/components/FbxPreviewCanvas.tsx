@@ -239,7 +239,7 @@ export default function FbxPreviewCanvas({ session, clipIndex }: FbxPreviewCanva
   if (!session.hasModel) {
     return (
       <div className="flex h-36 w-full flex-col items-center justify-center rounded-lg border border-white/10 bg-[#10131a] px-4 text-center">
-        <p className="text-xs font-medium text-slate-300">此 FBX 仅含骨骼动作，不含角色网格</p>
+        <p className="text-xs font-medium text-slate-300">此文件仅含骨骼动作，不含角色网格</p>
         <p className="mt-1 text-[11px] text-slate-500">
           可直接保存为独立动作 .glb，并应用到项目中的任意角色模型
         </p>

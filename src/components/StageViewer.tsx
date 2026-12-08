@@ -4,7 +4,12 @@ import { OrbitControls } from 'three/examples/jsm/controls/OrbitControls.js';
 import { GLTFLoader, type GLTF } from 'three/examples/jsm/loaders/GLTFLoader.js';
 import { RoomEnvironment } from 'three/examples/jsm/environments/RoomEnvironment.js';
 import * as SkeletonUtils from 'three/examples/jsm/utils/SkeletonUtils.js';
-import type { AnimationAsset, ModelAsset } from '../assets/assetCatalog';
+import {
+  loadGlbBinaryWithCache,
+  type AnimationAsset,
+  type DownloadProgressInfo,
+  type ModelAsset,
+} from '../assets/assetCatalog';
 import {
   retargetClipForModel,
   type AnimationSourceMeta,
@@ -23,6 +28,7 @@ interface StageViewerProps {
   animationAsset: AnimationAsset;
   replayTick: number;
   onLoadingChange?: (loading: boolean) => void;
+  onDownloadProgress?: (progress: DownloadProgressInfo | null) => void;
   onError?: (message: string | null) => void;
 }
 
@@ -152,14 +158,17 @@ export default function StageViewer({
   animationAsset,
   replayTick,
   onLoadingChange,
+  onDownloadProgress,
   onError,
 }: StageViewerProps) {
   const mountRef = useRef<HTMLDivElement | null>(null);
   const [contextLost, setContextLost] = useState(false);
 
   const onLoadingChangeRef = useRef(onLoadingChange);
+  const onDownloadProgressRef = useRef(onDownloadProgress);
   const onErrorRef = useRef(onError);
   onLoadingChangeRef.current = onLoadingChange;
+  onDownloadProgressRef.current = onDownloadProgress;
   onErrorRef.current = onError;
 
   const sceneRef = useRef<THREE.Scene | null>(null);
@@ -406,13 +415,26 @@ export default function StageViewer({
     lastReplayTickRef.current = replayTick;
 
     const seq = ++loadSeqRef.current;
+    const abortController = new AbortController();
     onLoadingChangeRef.current?.(true);
+    onDownloadProgressRef.current?.(null);
     onErrorRef.current?.(null);
 
     const loadModelGlb = async (asset: ModelAsset): Promise<GLTF> => {
       const cached = modelCacheRef.current.get(asset.url);
       if (cached) return cached;
-      const gltf = await loader.loadAsync(asset.url);
+      const { buffer } = await loadGlbBinaryWithCache(asset, {
+        signal: abortController.signal,
+        onProgress: (info) => {
+          if (seq === loadSeqRef.current) {
+            onDownloadProgressRef.current?.(info);
+          }
+        },
+      });
+      if (seq !== loadSeqRef.current) {
+        throw new DOMException('加载已切换', 'AbortError');
+      }
+      const gltf = await loader.parseAsync(buffer, '');
       modelCacheRef.current.set(asset.url, gltf);
       return gltf;
     };
@@ -420,7 +442,18 @@ export default function StageViewer({
     const loadAnimationGlb = async (asset: AnimationAsset): Promise<CachedAnimation> => {
       const cached = animCacheRef.current.get(asset.url);
       if (cached) return cached;
-      const gltf = await loader.loadAsync(asset.url);
+      const { buffer } = await loadGlbBinaryWithCache(asset, {
+        signal: abortController.signal,
+        onProgress: (info) => {
+          if (seq === loadSeqRef.current && !needsModelSwap) {
+            onDownloadProgressRef.current?.(info);
+          }
+        },
+      });
+      if (seq !== loadSeqRef.current) {
+        throw new DOMException('加载已切换', 'AbortError');
+      }
+      const gltf = await loader.parseAsync(buffer, '');
       const clip = gltf.animations.find((c) => c.tracks.length > 0);
       if (!clip) {
         throw new Error(`动作文件 ${asset.name} 中未包含有效动画轨道`);
@@ -491,16 +524,23 @@ export default function StageViewer({
           activeAnimUrlRef.current = animationAsset.url;
         }
       } catch (err) {
-        if (seq !== loadSeqRef.current) return;
+        if ((err as Error)?.name === 'AbortError' || seq !== loadSeqRef.current) {
+          return;
+        }
         const msg = err instanceof Error ? err.message : '资源加载失败';
         console.error('StageViewer load error:', err);
         onErrorRef.current?.(msg);
       } finally {
         if (seq === loadSeqRef.current) {
+          onDownloadProgressRef.current?.(null);
           onLoadingChangeRef.current?.(false);
         }
       }
     })();
+
+    return () => {
+      abortController.abort();
+    };
   }, [modelAsset, animationAsset, replayTick]);
 
   return (

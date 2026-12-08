@@ -1,5 +1,6 @@
 import * as THREE from 'three';
 import { FBXLoader } from 'three/examples/jsm/loaders/FBXLoader.js';
+import { GLTFLoader } from 'three/examples/jsm/loaders/GLTFLoader.js';
 import { GLTFExporter } from 'three/examples/jsm/exporters/GLTFExporter.js';
 import { mergeVertices } from 'three/examples/jsm/utils/BufferGeometryUtils.js';
 import * as SkeletonUtils from 'three/examples/jsm/utils/SkeletonUtils.js';
@@ -13,6 +14,8 @@ export interface ParsedClipInfo {
 
 export interface ParsedFbxSession {
   fileName: string;
+  fileKind: 'fbx' | 'glb';
+  fileSizeBytes: number;
   hasModel: boolean;
   meshCount: number;
   meshNames: string[];
@@ -329,6 +332,8 @@ export async function parseFbxFile(file: File): Promise<ParsedFbxSession> {
 
   return {
     fileName: file.name,
+    fileKind: 'fbx',
+    fileSizeBytes: file.size,
     hasModel: meshCount > 0,
     meshCount,
     meshNames,
@@ -448,3 +453,165 @@ export async function parseFbxFile(file: File): Promise<ParsedFbxSession> {
     },
   };
 }
+
+export async function parseGlbFile(file: File): Promise<ParsedFbxSession> {
+  const arrayBuffer = await file.arrayBuffer();
+  if (arrayBuffer.byteLength < 12) {
+    throw new Error('该文件体积过小，不是有效的二进制 GLB 模型');
+  }
+  const magic = new DataView(arrayBuffer, 0, 4).getUint32(0, true);
+  if (magic !== 0x46546c67) {
+    throw new Error('文件头校验失败，请选择有效的二进制 .glb 文件');
+  }
+
+  const loader = new GLTFLoader();
+  const gltf = await loader.parseAsync(arrayBuffer, '');
+  const group = gltf.scene;
+
+  group.updateMatrixWorld(true);
+  const rawBox = new THREE.Box3().setFromObject(group);
+  const rawSize = new THREE.Vector3();
+  rawBox.getSize(rawSize);
+
+  let meshCount = 0;
+  let boneCount = 0;
+  const meshNames: string[] = [];
+  group.traverse((obj) => {
+    if ((obj as THREE.Mesh).isMesh) {
+      meshCount++;
+      if (obj.name) meshNames.push(obj.name);
+    }
+    if ((obj as THREE.Bone).isBone) boneCount++;
+  });
+
+  const hipsBone = findPrimaryHipsBone(group);
+  let restHipsHeight = 0;
+  if (hipsBone) {
+    const hipsPos = new THREE.Vector3();
+    hipsBone.getWorldPosition(hipsPos);
+    restHipsHeight = hipsPos.y - (Number.isFinite(rawBox.min.y) ? rawBox.min.y : 0);
+  }
+
+  const validClips = (gltf.animations || [])
+    .filter((clip) => clip.tracks.length > 0 && clip.duration > 0)
+    .sort((a, b) => b.tracks.length - a.tracks.length || b.duration - a.duration);
+
+  const fileStem = sanitizeAssetName(file.name) || 'character';
+  const primaryClip = validClips[0];
+  let defaultAnimationName = fileStem;
+  if (primaryClip?.name) {
+    const cleanClip = sanitizeAssetName(primaryClip.name.split('|').pop() || primaryClip.name);
+    if (cleanClip && !GENERIC_CLIP_NAMES.has(primaryClip.name.trim().toLowerCase())) {
+      defaultAnimationName = cleanClip;
+    }
+  }
+
+  let disposed = false;
+
+  return {
+    fileName: file.name,
+    fileKind: 'glb',
+    fileSizeBytes: file.size,
+    hasModel: meshCount > 0,
+    meshCount,
+    meshNames,
+    boneCount,
+    clips: validClips.map((clip, index) => ({
+      index,
+      name: clip.name || `动作 ${index + 1}`,
+      duration: clip.duration,
+      trackCount: clip.tracks.length,
+    })),
+    defaultModelName: fileStem,
+    defaultAnimationName,
+    sourceModelHeight: Number.isFinite(rawSize.y) ? rawSize.y : 0,
+    restHipsHeight: Number.isFinite(restHipsHeight) ? restHipsHeight : 0,
+    createPreviewClone: () => {
+      const cloned = SkeletonUtils.clone(group);
+      cloned.traverse((obj) => {
+        if ((obj as THREE.Mesh).isMesh) {
+          const mesh = obj as THREE.Mesh;
+          if (mesh.material) {
+            if (Array.isArray(mesh.material)) {
+              mesh.material = mesh.material.map((m) => m.clone());
+            } else {
+              mesh.material = mesh.material.clone();
+            }
+          }
+          mesh.frustumCulled = false;
+        }
+      });
+      return {
+        model: cloned,
+        clips: validClips.map((c) => c.clone()),
+      };
+    },
+    exportGlbs: async (options: SplitExportOptions): Promise<SplitExportResult> => {
+      if (disposed) {
+        throw new Error('解析会话已释放，请重新选择文件');
+      }
+
+      const result: SplitExportResult = {};
+
+      // Preserve the original GLB file directly when saving a model (no re-encoding or bloat for 20-500MB models)
+      if (options.saveModel) {
+        if (meshCount === 0) {
+          throw new Error('当前 GLB 文件中未包含网格模型');
+        }
+        result.modelGlb = file;
+      }
+
+      if (options.saveAnimation) {
+        const chosenClip = validClips[options.clipIndex] || validClips[0];
+        if (!chosenClip) {
+          throw new Error('当前 GLB 文件中未包含有效动画轨道');
+        }
+        // If this is already a pure animation GLB with a single clip, upload it directly
+        if (meshCount === 0 && validClips.length === 1) {
+          result.animationGlb = file;
+        } else {
+          const animClip = chosenClip.clone();
+          animClip.name = options.animationName.trim();
+          animClip.optimize();
+
+          const referencedBones = new Set(
+            animClip.tracks.map((track) => track.name.split('.')[0])
+          );
+          const animRigRoot = cloneSkeletonHierarchy(group, referencedBones);
+          if (!animRigRoot) {
+            throw new Error('未能从 GLB 中提取骨骼节点层级');
+          }
+
+          animRigRoot.name = `${animClip.name}_rig`;
+          animRigRoot.userData = {
+            animationName: animClip.name,
+            sourceModelName: options.saveModel ? options.modelName.trim() : fileStem,
+            sourceModelHeight: Number.isFinite(rawSize.y) ? rawSize.y : 0,
+            restHipsHeight: Number.isFinite(restHipsHeight) ? restHipsHeight : 0,
+          };
+
+          result.animationGlb = await exportBinaryGlb(animRigRoot, [animClip]);
+        }
+      }
+
+      return result;
+    },
+    dispose: () => {
+      if (disposed) return;
+      disposed = true;
+      disposeGroup(group);
+    },
+  };
+}
+
+export async function parseAssetFile(file: File): Promise<ParsedFbxSession> {
+  const lower = file.name.toLowerCase();
+  if (lower.endsWith('.glb')) {
+    return parseGlbFile(file);
+  }
+  if (lower.endsWith('.fbx')) {
+    return parseFbxFile(file);
+  }
+  throw new Error('仅支持 .fbx 或 .glb 格式的 3D 模型与动作文件');
+}
+

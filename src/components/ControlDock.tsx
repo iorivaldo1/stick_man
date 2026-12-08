@@ -1,5 +1,5 @@
-import { useRef, type ChangeEvent } from 'react';
-import { Activity, Box, RefreshCw, SlidersHorizontal, Upload } from 'lucide-react';
+import { Activity, Box, PlusCircle, RefreshCw, SlidersHorizontal } from 'lucide-react';
+import { formatFileSize, type DownloadProgressInfo } from '../assets/assetCatalog';
 
 interface ControlDockProps {
   modelName: string;
@@ -9,10 +9,11 @@ interface ControlDockProps {
   animationIndex: number;
   animationCount: number;
   isLoading: boolean;
+  downloadProgress: DownloadProgressInfo | null;
   notice: string | null;
   onCycleModel: () => void;
   onCycleAnimation: () => void;
-  onSelectFbxFile: (file: File) => void;
+  onOpenImport: () => void;
   onOpenManager: () => void;
 }
 
@@ -24,26 +25,48 @@ export default function ControlDock({
   animationIndex,
   animationCount,
   isLoading,
+  downloadProgress,
   notice,
   onCycleModel,
   onCycleAnimation,
-  onSelectFbxFile,
+  onOpenImport,
   onOpenManager,
 }: ControlDockProps) {
-  const fileInputRef = useRef<HTMLInputElement | null>(null);
-
-  const handleFileChange = (event: ChangeEvent<HTMLInputElement>) => {
-    const selected = event.target.files?.[0];
-    // Reset input value so selecting the same file again still triggers onChange
-    event.target.value = '';
-    if (selected) {
-      onSelectFbxFile(selected);
-    }
-  };
-
   return (
     <div className="pointer-events-none fixed inset-x-0 bottom-6 z-20 flex flex-col items-center gap-2.5 px-4">
-      {notice && (
+      {downloadProgress && (
+        <div
+          role="status"
+          aria-live="polite"
+          className="w-full max-w-sm rounded-lg border border-white/10 bg-[#14171f]/95 px-3.5 py-2.5 shadow-lg backdrop-blur-sm"
+        >
+          <div className="flex items-center justify-between gap-3 text-xs">
+            <span className="truncate font-medium text-slate-100">
+              加载 {downloadProgress.assetName}
+            </span>
+            <span className="text-slate-400 tabular-nums shrink-0">
+              {downloadProgress.source === 'gdrive' ? 'Google 网盘' : '本地'}
+              {downloadProgress.percent !== null ? ` · ${downloadProgress.percent}%` : ''}
+            </span>
+          </div>
+          <div className="mt-1.5 h-1.5 w-full overflow-hidden rounded-full bg-white/10">
+            <div
+              className="h-full bg-sky-400 transition-[width] duration-150"
+              style={{
+                width: `${downloadProgress.percent !== null ? downloadProgress.percent : 25}%`,
+              }}
+            />
+          </div>
+          <p className="mt-1 text-[11px] text-slate-400 tabular-nums">
+            {formatFileSize(downloadProgress.loadedBytes)}
+            {downloadProgress.totalBytes
+              ? ` / ${formatFileSize(downloadProgress.totalBytes)}`
+              : ''}
+          </p>
+        </div>
+      )}
+
+      {!downloadProgress && notice && (
         <div
           role="status"
           aria-live="polite"
@@ -107,27 +130,18 @@ export default function ControlDock({
 
         <div className="mx-1 h-6 w-px bg-white/10 shrink-0" aria-hidden="true" />
 
-        <input
-          ref={fileInputRef}
-          type="file"
-          accept=".fbx"
-          onChange={handleFileChange}
-          className="hidden"
-          aria-hidden="true"
-          tabIndex={-1}
-        />
         <button
           type="button"
-          onClick={() => fileInputRef.current?.click()}
-          aria-label="上传 FBX 文件并拆解保存到项目"
+          onClick={onOpenImport}
+          aria-label="添加本地 FBX/GLB 或 Google 网盘模型"
           className="group flex min-h-[44px] items-center gap-2 rounded-lg px-3.5 py-2 text-left text-slate-100 transition-colors duration-150 hover:bg-sky-400/15 active:bg-sky-400/20 focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-sky-400/80 whitespace-nowrap shrink-0 cursor-pointer"
         >
-          <Upload
-            className="h-4 w-4 text-sky-400 transition-transform duration-150 group-hover:-translate-y-0.5 shrink-0"
+          <PlusCircle
+            className="h-4 w-4 text-sky-400 transition-transform duration-150 group-hover:scale-105 shrink-0"
             aria-hidden="true"
           />
           <span className="text-sm font-medium tracking-tight text-slate-100">
-            上传 FBX
+            添加资产
           </span>
         </button>
 
@@ -136,7 +150,7 @@ export default function ControlDock({
         <button
           type="button"
           onClick={onOpenManager}
-          aria-label="管理项目中的模型与动作文件"
+          aria-label="管理项目中的模型、动作与本地缓存"
           className="flex min-h-[44px] items-center gap-2 rounded-lg px-3.5 py-2 text-left text-slate-200 transition-colors duration-150 hover:bg-white/[0.06] hover:text-slate-100 active:bg-white/[0.1] focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-sky-400/80 whitespace-nowrap shrink-0 cursor-pointer"
         >
           <SlidersHorizontal className="h-4 w-4 text-slate-400 shrink-0" aria-hidden="true" />
