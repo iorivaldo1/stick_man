@@ -26,6 +26,33 @@ function detectSoftwareWebGL(): boolean {
   }
 }
 
+function createPreviewCheckerTexture(
+  repeatCount: number,
+  maxAnisotropy: number
+): THREE.CanvasTexture {
+  const size = 256;
+  const half = size / 2;
+  const canvas = document.createElement('canvas');
+  canvas.width = size;
+  canvas.height = size;
+  const ctx = canvas.getContext('2d');
+  if (ctx) {
+    ctx.fillStyle = '#222734';
+    ctx.fillRect(0, 0, size, size);
+    ctx.fillStyle = '#333a4a';
+    ctx.fillRect(0, 0, half, half);
+    ctx.fillRect(half, half, half, half);
+  }
+  const tex = new THREE.CanvasTexture(canvas);
+  tex.colorSpace = THREE.SRGBColorSpace;
+  tex.wrapS = THREE.RepeatWrapping;
+  tex.wrapT = THREE.RepeatWrapping;
+  tex.repeat.set(repeatCount, repeatCount);
+  tex.anisotropy = Math.max(1, maxAnisotropy);
+  tex.needsUpdate = true;
+  return tex;
+}
+
 export default function FbxPreviewCanvas({ session, clipIndex }: FbxPreviewCanvasProps) {
   const mountRef = useRef<HTMLDivElement | null>(null);
   const mixerRef = useRef<THREE.AnimationMixer | null>(null);
@@ -84,11 +111,15 @@ export default function FbxPreviewCanvas({ session, clipIndex }: FbxPreviewCanva
     rim.position.set(-2.4, 3.0, -3.5);
     scene.add(rim);
 
-    const floorGeo = new THREE.CircleGeometry(1.5, 48);
+    const floorTex = createPreviewCheckerTexture(
+      4,
+      renderer.capabilities.getMaxAnisotropy()
+    );
+    const floorGeo = new THREE.PlaneGeometry(3.2, 3.2);
     floorGeo.rotateX(-Math.PI / 2);
     const floorMat = new THREE.MeshStandardMaterial({
-      color: 0x232833,
-      roughness: 0.92,
+      map: floorTex,
+      roughness: 0.9,
       metalness: 0.04,
     });
     const floor = new THREE.Mesh(floorGeo, floorMat);
@@ -201,6 +232,7 @@ export default function FbxPreviewCanvas({ session, clipIndex }: FbxPreviewCanva
         }
       });
 
+      floorTex.dispose();
       floorGeo.dispose();
       floorMat.dispose();
       envTarget.dispose();

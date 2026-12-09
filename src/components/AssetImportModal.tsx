@@ -14,6 +14,11 @@ import {
   X,
 } from 'lucide-react';
 import {
+  classifyAnimationByName,
+  getPresetCategoryLabel,
+  type AnimationCategoryDef,
+} from '../assets/animationCategories';
+import {
   checkRemoteStorageStatus,
   clearAdminToken,
   formatFileSize,
@@ -35,12 +40,14 @@ export interface UploadedAssetsPayload {
   modelGlb?: Blob;
   animationName?: string;
   animationGlb?: Blob;
+  animationCategoryId?: string;
 }
 
 interface AssetImportModalProps {
   open: boolean;
   existingModelNames: string[];
   existingAnimationNames: string[];
+  categories: AnimationCategoryDef[];
   onClose: () => void;
   onSubmitCloudUpload: (
     payload: UploadedAssetsPayload,
@@ -52,6 +59,7 @@ export default function AssetImportModal({
   open,
   existingModelNames,
   existingAnimationNames,
+  categories,
   onClose,
   onSubmitCloudUpload,
 }: AssetImportModalProps) {
@@ -79,6 +87,7 @@ export default function AssetImportModal({
   const [modelName, setModelName] = useState('');
   const [saveAnimation, setSaveAnimation] = useState(false);
   const [animationName, setAnimationName] = useState('');
+  const [selectedAnimCategory, setSelectedAnimCategory] = useState('');
   const [clipIndex, setClipIndex] = useState(0);
 
   const probeServer = useCallback(async () => {
@@ -101,6 +110,7 @@ export default function AssetImportModal({
       setIsDragging(false);
       setTokenInput('');
       setTokenError(null);
+      setSelectedAnimCategory('');
       return;
     }
 
@@ -145,6 +155,7 @@ export default function AssetImportModal({
         setModelName(parsed.defaultModelName);
         setSaveAnimation(parsed.clips.length > 0 && (!parsed.hasModel || parsed.fileKind === 'fbx'));
         setAnimationName(parsed.defaultAnimationName);
+        setSelectedAnimCategory('');
         setClipIndex(0);
       })
       .catch((err) => {
@@ -257,6 +268,8 @@ export default function AssetImportModal({
           modelGlb: exported.modelGlb,
           animationName: saveAnimation ? trimmedAnimName : undefined,
           animationGlb: exported.animationGlb,
+          animationCategoryId:
+            saveAnimation && selectedAnimCategory ? selectedAnimCategory : undefined,
         },
         (progress) => setUploadProgress(progress)
       );
@@ -617,6 +630,32 @@ export default function AssetImportModal({
                         已存在同名动作，确认上传将覆盖更新
                       </p>
                     ) : null}
+
+                    <div className="flex items-center gap-2 pt-0.5">
+                      <label
+                        htmlFor="upload-anim-category"
+                        className="text-xs text-slate-400 whitespace-nowrap shrink-0"
+                      >
+                        动作分类
+                      </label>
+                      <select
+                        id="upload-anim-category"
+                        value={selectedAnimCategory}
+                        disabled={isSubmitting}
+                        onChange={(e) => setSelectedAnimCategory(e.target.value)}
+                        className="flex-1 min-w-0 rounded-lg border border-white/15 bg-[#0f1218] px-2.5 py-1.5 text-xs text-slate-200 focus:border-sky-400 focus:outline-none focus:ring-2 focus:ring-sky-400/30 disabled:opacity-50"
+                      >
+                        <option value="">
+                          自动识别（{getPresetCategoryLabel(classifyAnimationByName(trimmedAnimName))}）
+                        </option>
+                        {categories.map((cat) => (
+                          <option key={cat.id} value={cat.id}>
+                            {cat.label}
+                            {!cat.builtin ? '（自定义）' : ''}
+                          </option>
+                        ))}
+                      </select>
+                    </div>
                   </div>
                 )}
               </div>

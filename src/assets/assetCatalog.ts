@@ -137,20 +137,10 @@ const FALLBACK_MODELS: ModelAsset[] = [
   },
 ];
 
-const FALLBACK_ANIMATIONS: AnimationAsset[] = [
-  {
-    id: 'local_街舞',
-    name: '街舞',
-    url: encodeURI('/animations/街舞.glb'),
-    source: 'local',
-  },
-];
-
 export const MODEL_ASSETS: ModelAsset[] =
   BUILTIN_MODELS.length > 0 ? BUILTIN_MODELS : FALLBACK_MODELS;
 
-export const ANIMATION_ASSETS: AnimationAsset[] =
-  BUILTIN_ANIMATIONS.length > 0 ? BUILTIN_ANIMATIONS : FALLBACK_ANIMATIONS;
+export const ANIMATION_ASSETS: AnimationAsset[] = BUILTIN_ANIMATIONS;
 
 export function formatFileSize(bytes?: number | null): string {
   if (typeof bytes !== 'number' || !Number.isFinite(bytes) || bytes < 0) {

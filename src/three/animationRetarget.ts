@@ -47,7 +47,26 @@ function collectModelBoneIndex(root: THREE.Object3D): {
   return { exactNames, normalizedToExact, hipsBone };
 }
 
-export function measureLocalHipsHeight(root: THREE.Object3D): number {
+const REST_HIPS_HEIGHT_KEY = '__restLocalHipsHeight';
+
+function getHipsParentWorldScaleY(hipsBone: THREE.Bone, fallbackRoot: THREE.Object3D): number {
+  const scale = new THREE.Vector3();
+  if (hipsBone.parent) {
+    hipsBone.parent.getWorldScale(scale);
+  } else {
+    fallbackRoot.getWorldScale(scale);
+  }
+  const absY = Math.abs(scale.y);
+  return absY > 1e-6 ? absY : 1;
+}
+
+/**
+ * Measures and caches the model's rest-pose hips height (in hipsBone.parent's local space).
+ * MUST be called once on a freshly normalized, un-animated model before AnimationMixer runs,
+ * so switching away from low-hips animations (crouching, sitting, dying, breakdancing) never
+ * corrupts the hips translation scale of subsequent animations.
+ */
+export function captureRestHipsHeight(root: THREE.Object3D): number {
   const { hipsBone } = collectModelBoneIndex(root);
   if (!hipsBone) return 0;
 
@@ -56,17 +75,51 @@ export function measureLocalHipsHeight(root: THREE.Object3D): number {
   const hipsWorld = new THREE.Vector3();
   hipsBone.getWorldPosition(hipsWorld);
 
-  const scaleY = Math.abs(root.scale.y) > 1e-6 ? Math.abs(root.scale.y) : 1;
+  const parentScaleY = getHipsParentWorldScaleY(hipsBone, root);
+  let restHeight = hipsBone.position.y;
   if (!box.isEmpty() && Number.isFinite(box.min.y)) {
-    return (hipsWorld.y - box.min.y) / scaleY;
+    restHeight = (hipsWorld.y - box.min.y) / parentScaleY;
   }
-  return hipsBone.position.y;
+
+  if (Number.isFinite(restHeight) && restHeight > 1e-4) {
+    root.userData = {
+      ...(root.userData || {}),
+      [REST_HIPS_HEIGHT_KEY]: restHeight,
+    };
+    return restHeight;
+  }
+  return 0;
+}
+
+/**
+ * Fallback measurement for raw GLB animation files that lack custom userData.restHipsHeight.
+ */
+export function measureAnimationRigHipsHeight(root: THREE.Object3D): number {
+  const { hipsBone } = collectModelBoneIndex(root);
+  if (!hipsBone) return 0;
+  if (Number.isFinite(hipsBone.position.y) && Math.abs(hipsBone.position.y) > 1e-4) {
+    return Math.abs(hipsBone.position.y);
+  }
+  root.updateMatrixWorld(true);
+  const hipsWorld = new THREE.Vector3();
+  hipsBone.getWorldPosition(hipsWorld);
+  const parentScaleY = getHipsParentWorldScaleY(hipsBone, root);
+  const derived = Math.abs(hipsWorld.y) / parentScaleY;
+  return Number.isFinite(derived) && derived > 1e-4 ? derived : 0;
+}
+
+export function measureLocalHipsHeight(root: THREE.Object3D): number {
+  const cached = root.userData?.[REST_HIPS_HEIGHT_KEY];
+  if (typeof cached === 'number' && Number.isFinite(cached) && cached > 1e-4) {
+    return cached;
+  }
+  return captureRestHipsHeight(root);
 }
 
 /**
  * Adapts an AnimationClip to a target rigged model:
  * - Resolves bone track names via exact or normalized humanoid matching.
- * - Scales root hips translation tracks proportionally to the target rig's hips height.
+ * - Scales root hips translation tracks proportionally to the target rig's rest-pose hips height.
  * - Drops non-root translation tracks when retargeting across different character models
  *   to avoid limb stretching while preserving full rotational fidelity.
  */
