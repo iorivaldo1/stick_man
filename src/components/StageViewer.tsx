@@ -23,12 +23,31 @@ interface CachedAnimation {
   meta: AnimationSourceMeta;
 }
 
+export interface ComboPlaybackStatus {
+  stepIndex: number;
+  totalSteps: number;
+  animationName: string;
+  stepProgress: number;
+  isFinished: boolean;
+}
+
+interface ComboActionEntry {
+  action: THREE.AnimationAction;
+  clip: THREE.AnimationClip;
+  duration: number;
+  animationName: string;
+}
+
 interface StageViewerProps {
   modelAsset: ModelAsset;
   animationAsset: AnimationAsset;
+  comboAssets?: AnimationAsset[] | null;
+  comboLoop?: boolean;
+  comboPaused?: boolean;
   replayTick: number;
   onLoadingChange?: (loading: boolean) => void;
   onDownloadProgress?: (progress: DownloadProgressInfo | null) => void;
+  onComboStatusChange?: (status: ComboPlaybackStatus | null) => void;
   onError?: (message: string | null) => void;
 }
 
@@ -156,9 +175,13 @@ function disposeObjectResources(root: THREE.Object3D): void {
 export default function StageViewer({
   modelAsset,
   animationAsset,
+  comboAssets = null,
+  comboLoop = true,
+  comboPaused = false,
   replayTick,
   onLoadingChange,
   onDownloadProgress,
+  onComboStatusChange,
   onError,
 }: StageViewerProps) {
   const mountRef = useRef<HTMLDivElement | null>(null);
@@ -166,9 +189,11 @@ export default function StageViewer({
 
   const onLoadingChangeRef = useRef(onLoadingChange);
   const onDownloadProgressRef = useRef(onDownloadProgress);
+  const onComboStatusChangeRef = useRef(onComboStatusChange);
   const onErrorRef = useRef(onError);
   onLoadingChangeRef.current = onLoadingChange;
   onDownloadProgressRef.current = onDownloadProgress;
+  onComboStatusChangeRef.current = onComboStatusChange;
   onErrorRef.current = onError;
 
   const sceneRef = useRef<THREE.Scene | null>(null);
@@ -177,12 +202,27 @@ export default function StageViewer({
   const animCacheRef = useRef<Map<string, CachedAnimation>>(new Map());
 
   const activeModelIdRef = useRef<string | null>(null);
-  const activeAnimUrlRef = useRef<string | null>(null);
+  const activeAnimKeyRef = useRef<string | null>(null);
   const lastReplayTickRef = useRef<number>(replayTick);
   const activeModelObjRef = useRef<THREE.Object3D | null>(null);
   const mixerRef = useRef<THREE.AnimationMixer | null>(null);
   const activeActionRef = useRef<THREE.AnimationAction | null>(null);
   const loadSeqRef = useRef(0);
+
+  const comboQueueRef = useRef<ComboActionEntry[]>([]);
+  const comboStepRef = useRef(0);
+  const comboTransitioningRef = useRef(false);
+  const comboFinishedRef = useRef(false);
+  const comboLoopRef = useRef(comboLoop);
+  const comboPausedRef = useRef(comboPaused);
+  const lastReportedRef = useRef<{ step: number; pct: number; finished: boolean }>({
+    step: -1,
+    pct: -1,
+    finished: false,
+  });
+
+  comboLoopRef.current = comboLoop;
+  comboPausedRef.current = comboPaused;
 
   // Initialize WebGLRenderer, studio lighting, environment, and animation loop once
   useEffect(() => {
@@ -338,8 +378,74 @@ export default function StageViewer({
       const dt = Math.min(Math.max((now - lastTime) / 1000, 0), 0.05);
       lastTime = now;
 
-      if (mixerRef.current) {
+      if (mixerRef.current && !comboPausedRef.current) {
         mixerRef.current.update(dt);
+
+        const queue = comboQueueRef.current;
+        if (queue.length > 0) {
+          const idx = comboStepRef.current;
+          const cur = queue[idx];
+          if (cur && cur.duration > 0) {
+            if (queue.length === 1) {
+              if (!comboLoopRef.current && cur.action.time >= cur.duration - 1e-3) {
+                comboFinishedRef.current = true;
+              }
+            } else if (!comboTransitioningRef.current && !comboFinishedRef.current) {
+              const hasNext = idx + 1 < queue.length || comboLoopRef.current;
+              if (hasNext) {
+                const nextIdx = (idx + 1) % queue.length;
+                const next = queue[nextIdx];
+                const fadeDuration = Math.min(
+                  CROSSFADE_DURATION,
+                  cur.duration * 0.35,
+                  next.duration * 0.35
+                );
+                if (cur.action.time >= Math.max(0, cur.duration - fadeDuration)) {
+                  comboTransitioningRef.current = true;
+                  next.action.reset();
+                  next.action.setEffectiveTimeScale(1);
+                  next.action.setEffectiveWeight(1);
+                  next.action.play();
+                  cur.action.crossFadeTo(next.action, fadeDuration, false);
+                  activeActionRef.current = next.action;
+                  comboStepRef.current = nextIdx;
+                  comboTransitioningRef.current = false;
+                }
+              } else if (cur.action.time >= cur.duration - 1e-3) {
+                comboFinishedRef.current = true;
+              }
+            }
+
+            const activeIdx = comboStepRef.current;
+            const activeEntry = queue[activeIdx];
+            if (activeEntry && activeEntry.duration > 0) {
+              const rawProgress = activeEntry.action.time / activeEntry.duration;
+              const stepProgress = comboFinishedRef.current
+                ? 1
+                : Math.min(1, Math.max(0, rawProgress % 1 || (rawProgress >= 1 ? 1 : 0)));
+              const pct = Math.round(stepProgress * 50);
+              const last = lastReportedRef.current;
+              if (
+                last.step !== activeIdx ||
+                last.pct !== pct ||
+                last.finished !== comboFinishedRef.current
+              ) {
+                lastReportedRef.current = {
+                  step: activeIdx,
+                  pct,
+                  finished: comboFinishedRef.current,
+                };
+                onComboStatusChangeRef.current?.({
+                  stepIndex: activeIdx,
+                  totalSteps: queue.length,
+                  animationName: activeEntry.animationName,
+                  stepProgress,
+                  isFinished: comboFinishedRef.current,
+                });
+              }
+            }
+          }
+        }
       }
       controls.update();
       renderer.render(scene, camera);
@@ -375,8 +481,9 @@ export default function StageViewer({
         activeModelObjRef.current = null;
       }
       activeModelIdRef.current = null;
-      activeAnimUrlRef.current = null;
+      activeAnimKeyRef.current = null;
       activeActionRef.current = null;
+      comboQueueRef.current = [];
 
       modelCache.forEach((gltf) => disposeObjectResources(gltf.scene));
       modelCache.clear();
@@ -397,15 +504,50 @@ export default function StageViewer({
     };
   }, []);
 
-  // Load & bind model and animation assets whenever selection changes
+  // Dynamically update loop mode for active combo without reloading assets
+  useEffect(() => {
+    const queue = comboQueueRef.current;
+    const mixer = mixerRef.current;
+    if (!mixer || queue.length === 0) return;
+
+    if (queue.length === 1) {
+      const only = queue[0];
+      only.action.setLoop(comboLoop ? THREE.LoopRepeat : THREE.LoopOnce, comboLoop ? Infinity : 1);
+      only.action.clampWhenFinished = !comboLoop;
+      if (comboLoop && comboFinishedRef.current) {
+        comboFinishedRef.current = false;
+        only.action.reset().play();
+      }
+    } else if (comboLoop && comboFinishedRef.current) {
+      comboFinishedRef.current = false;
+      const prev = activeActionRef.current;
+      const first = queue[0];
+      first.action.reset();
+      first.action.setEffectiveTimeScale(1);
+      first.action.setEffectiveWeight(1);
+      first.action.play();
+      if (prev && prev !== first.action) {
+        prev.crossFadeTo(first.action, Math.min(CROSSFADE_DURATION, first.duration * 0.35), false);
+      }
+      activeActionRef.current = first.action;
+      comboStepRef.current = 0;
+    }
+  }, [comboLoop]);
+
+  // Load & bind model and animation (or combo sequence) whenever selection changes
   useEffect(() => {
     const scene = sceneRef.current;
     const loader = loaderRef.current;
     if (!scene || !loader) return;
 
+    const isComboMode = Boolean(comboAssets && comboAssets.length > 0);
+    const animKey = isComboMode
+      ? `combo:${comboAssets!.map((a) => a.url).join('|')}`
+      : `single:${animationAsset.url}`;
+
     const needsModelSwap = activeModelIdRef.current !== modelAsset.url;
     const needsAnimSwap =
-      activeAnimUrlRef.current !== animationAsset.url ||
+      activeAnimKeyRef.current !== animKey ||
       lastReplayTickRef.current !== replayTick;
 
     if (!needsModelSwap && !needsAnimSwap) {
@@ -439,13 +581,16 @@ export default function StageViewer({
       return gltf;
     };
 
-    const loadAnimationGlb = async (asset: AnimationAsset): Promise<CachedAnimation> => {
+    const loadAnimationGlb = async (
+      asset: AnimationAsset,
+      reportProgress: boolean
+    ): Promise<CachedAnimation> => {
       const cached = animCacheRef.current.get(asset.url);
       if (cached) return cached;
       const { buffer } = await loadGlbBinaryWithCache(asset, {
         signal: abortController.signal,
         onProgress: (info) => {
-          if (seq === loadSeqRef.current && !needsModelSwap) {
+          if (seq === loadSeqRef.current && reportProgress) {
             onDownloadProgressRef.current?.(info);
           }
         },
@@ -468,12 +613,22 @@ export default function StageViewer({
 
     (async () => {
       try {
-        const [modelGltf, animEntry] = await Promise.all([
+        const targetAnims = isComboMode ? comboAssets! : [animationAsset];
+        const uniqueAnims = Array.from(
+          new Map(targetAnims.map((a) => [a.url, a])).values()
+        );
+
+        const [modelGltf, ...loadedEntries] = await Promise.all([
           needsModelSwap ? loadModelGlb(modelAsset) : Promise.resolve(null),
-          loadAnimationGlb(animationAsset),
+          ...uniqueAnims.map((a, i) => loadAnimationGlb(a, !needsModelSwap && i === 0)),
         ]);
 
         if (seq !== loadSeqRef.current || !sceneRef.current) return;
+
+        const loadedByUrl = new Map<string, CachedAnimation>();
+        uniqueAnims.forEach((a, i) => {
+          loadedByUrl.set(a.url, loadedEntries[i]);
+        });
 
         let currentModel = activeModelObjRef.current;
         if (needsModelSwap && modelGltf) {
@@ -485,6 +640,7 @@ export default function StageViewer({
             scene.remove(activeModelObjRef.current);
           }
           activeActionRef.current = null;
+          comboQueueRef.current = [];
 
           const clonedModel = SkeletonUtils.clone(modelGltf.scene);
           normalizeAndGroundModel(clonedModel);
@@ -496,32 +652,114 @@ export default function StageViewer({
           mixerRef.current = new THREE.AnimationMixer(clonedModel);
         }
 
-        if (currentModel && mixerRef.current) {
-          const boundClip = retargetClipForModel(
-            animEntry.clip,
-            currentModel,
-            modelAsset.name,
-            animEntry.meta
-          );
-          const nextAction = mixerRef.current.clipAction(boundClip);
-          nextAction.setLoop(THREE.LoopRepeat, Infinity);
-
+        const mixer = mixerRef.current;
+        if (currentModel && mixer) {
           const prevAction = activeActionRef.current;
-          if (prevAction && prevAction !== nextAction) {
-            nextAction.reset();
-            nextAction.setEffectiveTimeScale(1);
-            nextAction.setEffectiveWeight(1);
-            nextAction.play();
-            prevAction.crossFadeTo(nextAction, CROSSFADE_DURATION, false);
-          } else {
-            nextAction.reset();
-            nextAction.setEffectiveTimeScale(1);
-            nextAction.setEffectiveWeight(1);
-            nextAction.play();
-          }
+          const oldQueue = comboQueueRef.current;
 
-          activeActionRef.current = nextAction;
-          activeAnimUrlRef.current = animationAsset.url;
+          if (isComboMode) {
+            const nextQueue: ComboActionEntry[] = targetAnims.map((asset, stepIdx) => {
+              const animEntry = loadedByUrl.get(asset.url)!;
+              const boundClip = retargetClipForModel(
+                animEntry.clip,
+                currentModel!,
+                modelAsset.name,
+                animEntry.meta
+              );
+              const uniqueClip = boundClip.clone();
+              uniqueClip.name = `${boundClip.name}__combo_${stepIdx}`;
+              const action = mixer.clipAction(uniqueClip);
+              if (targetAnims.length === 1) {
+                action.setLoop(
+                  comboLoopRef.current ? THREE.LoopRepeat : THREE.LoopOnce,
+                  comboLoopRef.current ? Infinity : 1
+                );
+                action.clampWhenFinished = !comboLoopRef.current;
+              } else {
+                action.setLoop(THREE.LoopOnce, 1);
+                action.clampWhenFinished = true;
+              }
+              return {
+                action,
+                clip: uniqueClip,
+                duration: Math.max(0.05, uniqueClip.duration),
+                animationName: asset.name,
+              };
+            });
+
+            comboQueueRef.current = nextQueue;
+            comboStepRef.current = 0;
+            comboTransitioningRef.current = false;
+            comboFinishedRef.current = false;
+            lastReportedRef.current = { step: -1, pct: -1, finished: false };
+
+            const first = nextQueue[0];
+            first.action.reset();
+            first.action.setEffectiveTimeScale(1);
+            first.action.setEffectiveWeight(1);
+            first.action.play();
+            if (prevAction && prevAction !== first.action) {
+              prevAction.crossFadeTo(first.action, CROSSFADE_DURATION, false);
+            }
+
+            oldQueue.forEach((item) => {
+              if (item.action !== prevAction) {
+                item.action.stop();
+              }
+              mixer.uncacheClip(item.clip);
+            });
+
+            activeActionRef.current = first.action;
+            activeAnimKeyRef.current = animKey;
+
+            onComboStatusChangeRef.current?.({
+              stepIndex: 0,
+              totalSteps: nextQueue.length,
+              animationName: first.animationName,
+              stepProgress: 0,
+              isFinished: false,
+            });
+          } else {
+            comboQueueRef.current = [];
+            comboStepRef.current = 0;
+            comboTransitioningRef.current = false;
+            comboFinishedRef.current = false;
+            lastReportedRef.current = { step: -1, pct: -1, finished: false };
+            onComboStatusChangeRef.current?.(null);
+
+            const animEntry = loadedByUrl.get(animationAsset.url)!;
+            const boundClip = retargetClipForModel(
+              animEntry.clip,
+              currentModel,
+              modelAsset.name,
+              animEntry.meta
+            );
+            const nextAction = mixer.clipAction(boundClip);
+            nextAction.setLoop(THREE.LoopRepeat, Infinity);
+
+            if (prevAction && prevAction !== nextAction) {
+              nextAction.reset();
+              nextAction.setEffectiveTimeScale(1);
+              nextAction.setEffectiveWeight(1);
+              nextAction.play();
+              prevAction.crossFadeTo(nextAction, CROSSFADE_DURATION, false);
+            } else {
+              nextAction.reset();
+              nextAction.setEffectiveTimeScale(1);
+              nextAction.setEffectiveWeight(1);
+              nextAction.play();
+            }
+
+            oldQueue.forEach((item) => {
+              if (item.action !== prevAction) {
+                item.action.stop();
+              }
+              mixer.uncacheClip(item.clip);
+            });
+
+            activeActionRef.current = nextAction;
+            activeAnimKeyRef.current = animKey;
+          }
         }
       } catch (err) {
         if ((err as Error)?.name === 'AbortError' || seq !== loadSeqRef.current) {
@@ -541,7 +779,7 @@ export default function StageViewer({
     return () => {
       abortController.abort();
     };
-  }, [modelAsset, animationAsset, replayTick]);
+  }, [modelAsset, animationAsset, comboAssets, replayTick]);
 
   return (
     <div className="relative h-full w-full select-none">
