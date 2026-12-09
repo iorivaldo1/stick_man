@@ -23,13 +23,22 @@ import {
   type ModelAsset,
   type UploadProgressInfo,
 } from './assets/assetCatalog';
+import {
+  deleteComboPreset,
+  loadComboPresets,
+  upsertComboPreset,
+  type ActiveComboState,
+  type ComboPreset,
+  type ComboStep,
+} from './assets/comboPresets';
 import AssetImportModal, {
   type UploadedAssetsPayload,
 } from './components/AssetImportModal';
 import AssetManagerModal, { type ManagerTab } from './components/AssetManagerModal';
 import CameraPanel, { type CameraParams } from './components/CameraPanel';
+import ComboBuilderModal from './components/ComboBuilderModal';
 import ControlDock, { type CategorizedAnimationItem } from './components/ControlDock';
-import StageViewer from './components/StageViewer';
+import StageViewer, { type ComboPlaybackStatus } from './components/StageViewer';
 
 export default function App() {
   const [models, setModels] = useState<ModelAsset[]>(MODEL_ASSETS);
@@ -47,6 +56,10 @@ export default function App() {
   const [importOpen, setImportOpen] = useState(false);
   const [managerOpen, setManagerOpen] = useState(false);
   const [managerInitialTab, setManagerInitialTab] = useState<ManagerTab>('animations');
+  const [comboBuilderOpen, setComboBuilderOpen] = useState(false);
+  const [comboPresets, setComboPresets] = useState<ComboPreset[]>(() => loadComboPresets());
+  const [activeCombo, setActiveCombo] = useState<ActiveComboState | null>(null);
+  const [comboStatus, setComboStatus] = useState<ComboPlaybackStatus | null>(null);
 
   const [categoryStore, setCategoryStore] = useState<AnimationCategoryStore>(() =>
     loadAnimationCategoryStore()
@@ -166,14 +179,28 @@ export default function App() {
     };
   }, [applyRefreshedCatalog, showHint]);
 
+  const resolvedComboAssets = useMemo(() => {
+    if (!activeCombo) return null;
+    const byName = new Map(animations.map((a) => [a.name, a]));
+    const resolved = activeCombo.steps
+      .map((s) => byName.get(s.animationName))
+      .filter((a): a is AnimationAsset => Boolean(a));
+    return resolved.length > 0 ? resolved : null;
+  }, [activeCombo, animations]);
+
   const handleTogglePlay = useCallback(() => {
+    if (activeCombo && comboStatus?.isFinished) {
+      setIsPlaying(true);
+      setReplayTick((prev) => prev + 1);
+      return;
+    }
     setIsPlaying((prev) => !prev);
-  }, []);
+  }, [activeCombo, comboStatus?.isFinished]);
 
   // Spacebar toggles Play / Pause when not typing or inside a modal
   useEffect(() => {
     const handleKeyDown = (e: KeyboardEvent) => {
-      if (e.code !== 'Space' || importOpen || managerOpen) return;
+      if (e.code !== 'Space' || importOpen || managerOpen || comboBuilderOpen) return;
       const target = e.target as HTMLElement | null;
       if (
         target &&
@@ -185,11 +212,11 @@ export default function App() {
         return;
       }
       e.preventDefault();
-      setIsPlaying((prev) => !prev);
+      handleTogglePlay();
     };
     window.addEventListener('keydown', handleKeyDown);
     return () => window.removeEventListener('keydown', handleKeyDown);
-  }, [importOpen, managerOpen]);
+  }, [importOpen, managerOpen, comboBuilderOpen, handleTogglePlay]);
 
   const handleCycleModel = useCallback(() => {
     if (models.length <= 1) {
@@ -199,7 +226,19 @@ export default function App() {
     setModelIndex((prev) => (prev + 1) % models.length);
   }, [models.length, showHint]);
 
+  const handleSelectSingleAnimation = useCallback((idx: number) => {
+    setActiveCombo(null);
+    setComboStatus(null);
+    setAnimationIndex(idx);
+  }, []);
+
   const handleCycleAnimation = useCallback(() => {
+    if (activeCombo) {
+      setActiveCombo(null);
+      setComboStatus(null);
+      showHint('已退出组合模式，切换为单动作循环');
+      return;
+    }
     if (animations.length === 0) {
       showHint('云端暂无动作，可点击「添加资产」上传至云服务器');
       return;
@@ -231,6 +270,7 @@ export default function App() {
     const nextItem = currentPos >= 0 ? scoped[(currentPos + 1) % scoped.length] : scoped[0];
     setAnimationIndex(nextItem.index);
   }, [
+    activeCombo,
     animations.length,
     selectedCategoryId,
     categorizedAnimations,
@@ -238,6 +278,33 @@ export default function App() {
     animationIndex,
     showHint,
   ]);
+
+  const handleSaveComboPreset = useCallback(
+    (preset: { id?: string; name: string; steps: ComboStep[]; loop: boolean }) => {
+      setComboPresets((prev) => upsertComboPreset(prev, preset));
+    },
+    []
+  );
+
+  const handleDeleteComboPreset = useCallback((id: string) => {
+    setComboPresets((prev) => deleteComboPreset(prev, id));
+  }, []);
+
+  const handleExecuteCombo = useCallback(
+    (combo: ActiveComboState) => {
+      setActiveCombo(combo);
+      setIsPlaying(true);
+      setReplayTick((prev) => prev + 1);
+      showHint(`开始执行组合「${combo.name}」（${combo.steps.length} 个动作）`);
+    },
+    [showHint]
+  );
+
+  const handleExitCombo = useCallback(() => {
+    setActiveCombo(null);
+    setComboStatus(null);
+    showHint('已退出组合动作模式');
+  }, [showHint]);
 
   const handleCreateCategory = useCallback(
     (label: string): { error?: string } => {
@@ -342,11 +409,14 @@ export default function App() {
       <StageViewer
         modelAsset={activeModel}
         animationAsset={activeAnimation}
+        comboAssets={resolvedComboAssets}
+        comboLoop={activeCombo?.loop ?? true}
         replayTick={replayTick}
         resetCameraTick={resetCameraTick}
         isPlaying={isPlaying}
         onLoadingChange={setIsLoading}
         onDownloadProgress={setDownloadProgress}
+        onComboStatusChange={setComboStatus}
         onError={setErrorMessage}
         onCameraChange={setCameraParams}
       />
@@ -371,13 +441,37 @@ export default function App() {
         isLoading={isLoading}
         downloadProgress={downloadProgress}
         notice={errorMessage ?? hintMessage}
+        activeCombo={activeCombo}
+        comboStatus={comboStatus}
         onTogglePlay={handleTogglePlay}
         onCycleModel={handleCycleModel}
         onCycleAnimation={handleCycleAnimation}
         onSelectCategory={setSelectedCategoryId}
-        onSelectAnimation={(idx) => setAnimationIndex(idx)}
+        onSelectAnimation={handleSelectSingleAnimation}
+        onOpenComboBuilder={() => setComboBuilderOpen(true)}
+        onReplayCombo={() => {
+          setIsPlaying(true);
+          setReplayTick((prev) => prev + 1);
+        }}
+        onToggleComboLoop={() =>
+          setActiveCombo((prev) => (prev ? { ...prev, loop: !prev.loop } : null))
+        }
+        onExitCombo={handleExitCombo}
         onOpenImport={() => setImportOpen(true)}
         onOpenManager={handleOpenManager}
+      />
+
+      <ComboBuilderModal
+        open={comboBuilderOpen}
+        categorizedAnimations={categorizedAnimations}
+        categories={allCategories}
+        categoryCounts={categoryCounts}
+        presets={comboPresets}
+        activeCombo={activeCombo}
+        onClose={() => setComboBuilderOpen(false)}
+        onSavePreset={handleSaveComboPreset}
+        onDeletePreset={handleDeleteComboPreset}
+        onExecuteCombo={handleExecuteCombo}
       />
 
       <AssetImportModal
@@ -402,7 +496,7 @@ export default function App() {
         activeAnimationName={activeAnimation?.name ?? ''}
         onClose={() => setManagerOpen(false)}
         onSelectModel={(idx) => setModelIndex(idx)}
-        onSelectAnimation={(idx) => setAnimationIndex(idx)}
+        onSelectAnimation={handleSelectSingleAnimation}
         onSelectCategory={setSelectedCategoryId}
         onCreateCategory={handleCreateCategory}
         onDeleteCategory={handleDeleteCategory}

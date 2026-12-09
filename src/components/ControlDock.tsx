@@ -4,10 +4,14 @@ import {
   Box,
   Check,
   ChevronUp,
+  Layers,
   Pause,
+  Pencil,
   Play,
   PlusCircle,
   RefreshCw,
+  Repeat,
+  RotateCcw,
   Search,
   SlidersHorizontal,
   X,
@@ -21,6 +25,8 @@ import {
   type AnimationAsset,
   type DownloadProgressInfo,
 } from '../assets/assetCatalog';
+import type { ActiveComboState } from '../assets/comboPresets';
+import type { ComboPlaybackStatus } from './StageViewer';
 
 export interface CategorizedAnimationItem {
   asset: AnimationAsset;
@@ -43,11 +49,17 @@ interface ControlDockProps {
   isLoading: boolean;
   downloadProgress: DownloadProgressInfo | null;
   notice: string | null;
+  activeCombo: ActiveComboState | null;
+  comboStatus: ComboPlaybackStatus | null;
   onTogglePlay: () => void;
   onCycleModel: () => void;
   onCycleAnimation: () => void;
   onSelectCategory: (categoryId: string) => void;
   onSelectAnimation: (index: number) => void;
+  onOpenComboBuilder: () => void;
+  onReplayCombo: () => void;
+  onToggleComboLoop: () => void;
+  onExitCombo: () => void;
   onOpenImport: () => void;
   onOpenManager: (tab?: 'animations' | 'models') => void;
 }
@@ -67,11 +79,17 @@ export default function ControlDock({
   isLoading,
   downloadProgress,
   notice,
+  activeCombo,
+  comboStatus,
   onTogglePlay,
   onCycleModel,
   onCycleAnimation,
   onSelectCategory,
   onSelectAnimation,
+  onOpenComboBuilder,
+  onReplayCombo,
+  onToggleComboLoop,
+  onExitCombo,
   onOpenImport,
   onOpenManager,
 }: ControlDockProps) {
@@ -188,6 +206,100 @@ export default function ControlDock({
           className="rounded-lg border border-white/10 bg-[#14171f]/95 px-3.5 py-1.5 text-xs font-medium text-slate-200 shadow-lg"
         >
           {notice}
+        </div>
+      )}
+
+      {/* Active Combo Playback HUD */}
+      {!animMenuOpen && activeCombo && (
+        <div className="pointer-events-auto w-full max-w-xl rounded-xl border border-sky-400/25 bg-[#14171f]/95 px-3.5 py-2.5 shadow-[0_12px_32px_rgba(0,0,0,0.45)] backdrop-blur-sm">
+          <div className="flex items-center justify-between gap-3">
+            <div className="flex min-w-0 items-center gap-2 text-xs">
+              <Layers className="h-3.5 w-3.5 text-sky-400 shrink-0" aria-hidden="true" />
+              <span className="truncate font-semibold text-slate-100">{activeCombo.name}</span>
+              {comboStatus && (
+                <span className="truncate text-slate-400 tabular-nums">
+                  · {comboStatus.stepIndex + 1}/{comboStatus.totalSteps} {comboStatus.animationName}
+                  {comboStatus.isFinished ? ' (已完成)' : ''}
+                </span>
+              )}
+            </div>
+
+            <div className="flex items-center gap-1 shrink-0">
+              <button
+                type="button"
+                onClick={onReplayCombo}
+                aria-label="重播整套组合"
+                title="重播"
+                className="rounded-md p-1.5 text-slate-300 transition-colors hover:bg-white/[0.08] hover:text-white cursor-pointer"
+              >
+                <RotateCcw className="h-3.5 w-3.5" aria-hidden="true" />
+              </button>
+              <button
+                type="button"
+                onClick={onToggleComboLoop}
+                aria-label={activeCombo.loop ? '切换为单次播放' : '切换为循环播放'}
+                title={
+                  activeCombo.loop
+                    ? '当前：循环播放（点击切换单次）'
+                    : '当前：单次播放（点击切换循环）'
+                }
+                className={`rounded-md p-1.5 transition-colors cursor-pointer ${
+                  activeCombo.loop
+                    ? 'bg-sky-400/15 text-sky-300 hover:bg-sky-400/25'
+                    : 'text-slate-400 hover:bg-white/[0.08] hover:text-slate-200'
+                }`}
+              >
+                <Repeat className="h-3.5 w-3.5" aria-hidden="true" />
+              </button>
+              <button
+                type="button"
+                onClick={onOpenComboBuilder}
+                aria-label="编辑当前组合"
+                title="编辑组合"
+                className="rounded-md p-1.5 text-slate-300 transition-colors hover:bg-white/[0.08] hover:text-white cursor-pointer"
+              >
+                <Pencil className="h-3.5 w-3.5" aria-hidden="true" />
+              </button>
+              <button
+                type="button"
+                onClick={onExitCombo}
+                aria-label="退出组合模式"
+                title="退出组合模式"
+                className="rounded-md p-1.5 text-slate-400 transition-colors hover:bg-red-500/15 hover:text-red-300 cursor-pointer"
+              >
+                <X className="h-3.5 w-3.5" aria-hidden="true" />
+              </button>
+            </div>
+          </div>
+
+          {comboStatus && comboStatus.totalSteps > 0 && (
+            <div className="mt-2 flex gap-1">
+              {Array.from({ length: comboStatus.totalSteps }).map((_, i) => {
+                const isDone =
+                  i < comboStatus.stepIndex ||
+                  (comboStatus.isFinished && i === comboStatus.stepIndex);
+                const isCurrent = i === comboStatus.stepIndex && !comboStatus.isFinished;
+                const widthPct = isDone
+                  ? 100
+                  : isCurrent
+                    ? Math.round(comboStatus.stepProgress * 100)
+                    : 0;
+                return (
+                  <div
+                    key={i}
+                    className="h-1 flex-1 overflow-hidden rounded-full bg-white/10"
+                  >
+                    <div
+                      className={`h-full transition-[width] duration-100 ${
+                        isDone ? 'bg-sky-400/80' : 'bg-sky-400'
+                      }`}
+                      style={{ width: `${widthPct}%` }}
+                    />
+                  </div>
+                );
+              })}
+            </div>
+          )}
         </div>
       )}
 
@@ -454,6 +566,34 @@ export default function ControlDock({
             />
           </button>
         </div>
+
+        <div className="mx-1 h-6 w-px bg-white/10 shrink-0" aria-hidden="true" />
+
+        <button
+          type="button"
+          onClick={() => {
+            setAnimMenuOpen(false);
+            onOpenComboBuilder();
+          }}
+          disabled={animationCount === 0}
+          aria-label="编排并执行自定义动作组合"
+          className={`group flex min-h-[44px] items-center gap-2 rounded-lg px-3.5 py-2 text-left transition-colors duration-150 focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-sky-400/80 disabled:cursor-not-allowed disabled:opacity-60 whitespace-nowrap shrink-0 cursor-pointer ${
+            activeCombo
+              ? 'bg-sky-400/15 text-sky-200 hover:bg-sky-400/20'
+              : 'text-slate-100 hover:bg-white/[0.06] active:bg-white/[0.1]'
+          }`}
+        >
+          <Layers
+            className="h-4 w-4 text-sky-400 transition-transform duration-150 group-hover:scale-105 shrink-0"
+            aria-hidden="true"
+          />
+          <span className="text-sm font-medium tracking-tight">组合动作</span>
+          {activeCombo && (
+            <span className="rounded bg-sky-400/20 px-1.5 py-0.5 text-[10px] font-semibold text-sky-300 tabular-nums">
+              {activeCombo.steps.length}
+            </span>
+          )}
+        </button>
 
         <div className="mx-1 h-6 w-px bg-white/10 shrink-0" aria-hidden="true" />
 
