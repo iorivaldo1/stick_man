@@ -87,7 +87,7 @@ export default function CameraPanel({ params, onResetCamera }: CameraPanelProps)
           onClick={() => setCollapsed(false)}
           aria-expanded={false}
           aria-label="展开相机参数面板"
-          className="flex min-h-[38px] items-center gap-2 rounded-xl border border-white/10 bg-[#14171f]/95 px-3 py-1.5 text-xs font-medium text-slate-200 shadow-[0_10px_28px_rgba(0,0,0,0.4)] transition-colors hover:bg-[#1a1e29] hover:text-white focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-sky-400/80 whitespace-nowrap cursor-pointer"
+          className="flex min-h-[38px] items-center gap-2 rounded-2xl border border-white/[0.11] bg-[#131720] px-3.5 py-1.5 text-xs font-medium text-slate-200 shadow-[0_14px_36px_rgba(0,0,0,0.48)] transition-colors hover:bg-[#191f2b] hover:text-white focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-sky-400/80 whitespace-nowrap cursor-pointer"
         >
           <Camera className="h-3.5 w-3.5 text-sky-400 shrink-0" aria-hidden="true" />
           <span>相机参数</span>
@@ -100,7 +100,7 @@ export default function CameraPanel({ params, onResetCamera }: CameraPanelProps)
   return (
     <aside
       aria-label="相机参数面板"
-      className="fixed top-4 right-4 z-20 w-[256px] rounded-xl border border-white/10 bg-[#14171f]/95 text-slate-100 shadow-[0_14px_36px_rgba(0,0,0,0.45)]"
+      className="fixed top-4 right-4 z-20 w-[260px] rounded-2xl border border-white/[0.11] bg-[#131720] text-slate-100 shadow-[0_18px_48px_rgba(0,0,0,0.56)]"
     >
       {/* Header */}
       <div className="flex items-center justify-between gap-2 border-b border-white/10 px-3 py-2">
@@ -149,7 +149,7 @@ export default function CameraPanel({ params, onResetCamera }: CameraPanelProps)
       </div>
 
       {/* Body */}
-      <div className="space-y-2.5 px-3 py-2.5 text-[11px] font-mono tabular-nums">
+      <div className="space-y-2.5 px-3.5 py-3 text-[11px] font-['JetBrains_Mono',monospace] tabular-nums">
         {/* Position */}
         <div className="space-y-1">
           <div className="flex items-center justify-between font-sans text-[11px] text-slate-400">
@@ -157,15 +157,15 @@ export default function CameraPanel({ params, onResetCamera }: CameraPanelProps)
             <span className="text-[10px] text-slate-500">m</span>
           </div>
           <div className="grid grid-cols-3 gap-1.5">
-            <div className="flex items-center justify-between rounded-md bg-[#10131a] px-2 py-1">
+            <div className="flex items-center justify-between rounded-lg border border-white/[0.06] bg-[#0d1017] px-2 py-1">
               <span className="text-rose-400/90">X</span>
               <span className="text-slate-100">{params ? fmt(params.position.x) : '--'}</span>
             </div>
-            <div className="flex items-center justify-between rounded-md bg-[#10131a] px-2 py-1">
+            <div className="flex items-center justify-between rounded-lg border border-white/[0.06] bg-[#0d1017] px-2 py-1">
               <span className="text-emerald-400/90">Y</span>
               <span className="text-slate-100">{params ? fmt(params.position.y) : '--'}</span>
             </div>
-            <div className="flex items-center justify-between rounded-md bg-[#10131a] px-2 py-1">
+            <div className="flex items-center justify-between rounded-lg border border-white/[0.06] bg-[#0d1017] px-2 py-1">
               <span className="text-sky-400/90">Z</span>
               <span className="text-slate-100">{params ? fmt(params.position.z) : '--'}</span>
             </div>
@@ -179,15 +179,15 @@ export default function CameraPanel({ params, onResetCamera }: CameraPanelProps)
             <span className="text-[10px] text-slate-500">m</span>
           </div>
           <div className="grid grid-cols-3 gap-1.5">
-            <div className="flex items-center justify-between rounded-md bg-[#10131a] px-2 py-1">
+            <div className="flex items-center justify-between rounded-lg border border-white/[0.06] bg-[#0d1017] px-2 py-1">
               <span className="text-rose-400/90">X</span>
               <span className="text-slate-100">{params ? fmt(params.target.x) : '--'}</span>
             </div>
-            <div className="flex items-center justify-between rounded-md bg-[#10131a] px-2 py-1">
+            <div className="flex items-center justify-between rounded-lg border border-white/[0.06] bg-[#0d1017] px-2 py-1">
               <span className="text-emerald-400/90">Y</span>
               <span className="text-slate-100">{params ? fmt(params.target.y) : '--'}</span>
             </div>
-            <div className="flex items-center justify-between rounded-md bg-[#10131a] px-2 py-1">
+            <div className="flex items-center justify-between rounded-lg border border-white/[0.06] bg-[#0d1017] px-2 py-1">
               <span className="text-sky-400/90">Z</span>
               <span className="text-slate-100">{params ? fmt(params.target.z) : '--'}</span>
             </div>

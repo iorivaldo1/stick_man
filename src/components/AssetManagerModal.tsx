@@ -25,6 +25,7 @@ import {
   getCacheStats,
   type CacheStats,
 } from '../assets/assetCache';
+import { clearAllCachedThumbnails } from '../assets/modelThumbnailCache';
 import {
   formatFileSize,
   getAdminToken,
@@ -226,7 +227,7 @@ export default function AssetManagerModal({
   const handleClearCache = async () => {
     setClearingCache(true);
     try {
-      await clearAllCachedGlbs();
+      await Promise.all([clearAllCachedGlbs(), clearAllCachedThumbnails()]);
       await refreshCacheStats();
     } finally {
       setClearingCache(false);

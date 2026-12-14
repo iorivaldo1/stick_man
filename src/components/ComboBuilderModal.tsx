@@ -25,7 +25,7 @@ import {
   type ComboPreset,
   type ComboStep,
 } from '../assets/comboPresets';
-import type { CategorizedAnimationItem } from './ControlDock';
+import type { CategorizedAnimationItem } from './ModelActionPopover';
 
 interface ComboBuilderModalProps {
   open: boolean;

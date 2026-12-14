@@ -24,39 +24,72 @@ const DEFAULT_CAMERA_POS = new THREE.Vector3(-5.92, 4.27, 6.98);
 const DEFAULT_CAMERA_TARGET = new THREE.Vector3(0.0, 0.94, 0.0);
 const DEFAULT_CAMERA_FOV = 40;
 
+export const CHECKERBOARD_SIZE = 24;
+export const CHECKERBOARD_HALF = CHECKERBOARD_SIZE / 2;
+const BOARD_MARGIN = 0.55;
+const DRAG_THRESHOLD_PX = 5;
+
+export interface StageModelInstance {
+  instanceId: string;
+  model: ModelAsset;
+  position: { x: number; z: number };
+  rotationY: number;
+  animation: AnimationAsset | null;
+  isPlaying: boolean;
+}
+
 interface CachedAnimation {
   clip: THREE.AnimationClip;
   meta: AnimationSourceMeta;
 }
 
-export interface ComboPlaybackStatus {
-  stepIndex: number;
-  totalSteps: number;
-  animationName: string;
-  stepProgress: number;
-  isFinished: boolean;
-}
-
-interface ComboActionEntry {
-  action: THREE.AnimationAction;
-  clip: THREE.AnimationClip;
-  duration: number;
-  animationName: string;
+interface RuntimeInstance {
+  instanceId: string;
+  rootGroup: THREE.Group;
+  hitProxy: THREE.Mesh;
+  contactShadow: THREE.Mesh;
+  selectionRing: THREE.Mesh;
+  selectionRingMat: THREE.MeshBasicMaterial;
+  modelObj: THREE.Object3D | null;
+  modelUrl: string | null;
+  modelName: string;
+  mixer: THREE.AnimationMixer | null;
+  activeAction: THREE.AnimationAction | null;
+  animUrl: string | null;
+  targetRotationY: number;
+  isPlaying: boolean;
+  boundClips: Map<string, THREE.AnimationClip>;
+  loadSeq: number;
+  abortController: AbortController | null;
 }
 
 interface StageViewerProps {
-  modelAsset: ModelAsset;
-  animationAsset: AnimationAsset | null;
-  comboAssets?: AnimationAsset[] | null;
-  comboLoop?: boolean;
-  replayTick: number;
+  instances: StageModelInstance[];
+  selectedInstanceId: string | null;
+  globalIsPlaying: boolean;
   resetCameraTick?: number;
-  isPlaying: boolean;
+  draggingModelFromCatalog?: ModelAsset | null;
+  draggingModelIndex?: number | null;
+  popoverAnchorRef?: React.RefObject<HTMLDivElement | null>;
+  onSelectInstance: (instanceId: string | null) => void;
+  onMoveInstance: (instanceId: string, position: { x: number; z: number }) => void;
+  onDropModelAtPosition: (modelIndex: number, position: { x: number; z: number }) => void;
   onLoadingChange?: (loading: boolean) => void;
   onDownloadProgress?: (progress: DownloadProgressInfo | null) => void;
-  onComboStatusChange?: (status: ComboPlaybackStatus | null) => void;
   onError?: (message: string | null) => void;
   onCameraChange?: (params: CameraParams) => void;
+}
+
+// Reusable math objects (zero GC in render/pointer loops)
+const _ndc = new THREE.Vector2();
+const _raycaster = new THREE.Raycaster();
+const _groundPlane = new THREE.Plane(new THREE.Vector3(0, 1, 0), 0);
+const _hitPoint = new THREE.Vector3();
+const _anchorWorld = new THREE.Vector3();
+
+function clampToBoard(val: number): number {
+  const limit = CHECKERBOARD_HALF - BOARD_MARGIN;
+  return Math.max(-limit, Math.min(limit, val));
 }
 
 function detectSoftwareWebGL(): boolean {
@@ -120,7 +153,6 @@ function createCheckerboardFloorTexture(
     ctx.fillRect(0, 0, half, half);
     ctx.fillRect(half, half, half, half);
 
-    // Subtle grout seam along tile boundaries for crisp grazing-angle definition
     ctx.strokeStyle = 'rgba(255, 255, 255, 0.05)';
     ctx.lineWidth = 2;
     ctx.beginPath();
@@ -226,141 +258,135 @@ function disposeObjectResources(root: THREE.Object3D): void {
 }
 
 export default function StageViewer({
-  modelAsset,
-  animationAsset,
-  comboAssets = null,
-  comboLoop = true,
-  replayTick,
+  instances,
+  selectedInstanceId,
+  globalIsPlaying,
   resetCameraTick = 0,
-  isPlaying,
+  draggingModelFromCatalog = null,
+  draggingModelIndex = null,
+  popoverAnchorRef,
+  onSelectInstance,
+  onMoveInstance,
+  onDropModelAtPosition,
   onLoadingChange,
   onDownloadProgress,
-  onComboStatusChange,
   onError,
   onCameraChange,
 }: StageViewerProps) {
   const mountRef = useRef<HTMLDivElement | null>(null);
   const [contextLost, setContextLost] = useState(false);
+  const [isDragOverStage, setIsDragOverStage] = useState(false);
 
+  const onSelectInstanceRef = useRef(onSelectInstance);
+  const onMoveInstanceRef = useRef(onMoveInstance);
+  const onDropModelAtPositionRef = useRef(onDropModelAtPosition);
   const onLoadingChangeRef = useRef(onLoadingChange);
   const onDownloadProgressRef = useRef(onDownloadProgress);
-  const onComboStatusChangeRef = useRef(onComboStatusChange);
   const onErrorRef = useRef(onError);
   const onCameraChangeRef = useRef(onCameraChange);
+
+  onSelectInstanceRef.current = onSelectInstance;
+  onMoveInstanceRef.current = onMoveInstance;
+  onDropModelAtPositionRef.current = onDropModelAtPosition;
   onLoadingChangeRef.current = onLoadingChange;
   onDownloadProgressRef.current = onDownloadProgress;
-  onComboStatusChangeRef.current = onComboStatusChange;
   onErrorRef.current = onError;
   onCameraChangeRef.current = onCameraChange;
 
-  const isPlayingRef = useRef(isPlaying);
-  isPlayingRef.current = isPlaying;
+  const globalIsPlayingRef = useRef(globalIsPlaying);
+  globalIsPlayingRef.current = globalIsPlaying;
+
+  const selectedInstanceIdRef = useRef(selectedInstanceId);
+  selectedInstanceIdRef.current = selectedInstanceId;
+
+  const popoverAnchorRefMirror = useRef(popoverAnchorRef);
+  popoverAnchorRefMirror.current = popoverAnchorRef;
 
   const sceneRef = useRef<THREE.Scene | null>(null);
   const cameraRef = useRef<THREE.PerspectiveCamera | null>(null);
   const controlsRef = useRef<OrbitControls | null>(null);
+  const rendererRef = useRef<THREE.WebGLRenderer | null>(null);
   const emitCameraRef = useRef<((force?: boolean) => void) | null>(null);
   const lastResetTickRef = useRef(resetCameraTick);
   const loaderRef = useRef<GLTFLoader | null>(null);
+
   const modelCacheRef = useRef<Map<string, GLTF>>(new Map());
+  const modelInflightRef = useRef<Map<string, Promise<GLTF>>>(new Map());
   const animCacheRef = useRef<Map<string, CachedAnimation>>(new Map());
+  const animInflightRef = useRef<Map<string, Promise<CachedAnimation>>>(new Map());
 
-  const activeModelIdRef = useRef<string | null>(null);
-  const activeAnimKeyRef = useRef<string | null>(null);
-  const lastReplayTickRef = useRef<number>(replayTick);
-  const activeModelObjRef = useRef<THREE.Object3D | null>(null);
-  const mixerRef = useRef<THREE.AnimationMixer | null>(null);
-  const activeActionRef = useRef<THREE.AnimationAction | null>(null);
-  const boundClipCacheRef = useRef<Map<string, THREE.AnimationClip>>(new Map());
-  const loadSeqRef = useRef(0);
+  const runtimeMapRef = useRef<Map<string, RuntimeInstance>>(new Map());
+  const sharedResourcesRef = useRef<{
+    hitProxyGeo: THREE.CylinderGeometry;
+    hitProxyMat: THREE.MeshBasicMaterial;
+    contactGeo: THREE.PlaneGeometry;
+    contactMat: THREE.MeshBasicMaterial;
+    ringGeo: THREE.RingGeometry;
+    dropMarker: THREE.Group;
+  } | null>(null);
 
-  const comboQueueRef = useRef<ComboActionEntry[]>([]);
-  const comboStepRef = useRef(0);
-  const comboFinishedRef = useRef(false);
-  const comboLoopRef = useRef(comboLoop);
-  const lastReportedRef = useRef<{ step: number; pct: number; finished: boolean }>({
-    step: -1,
-    pct: -1,
-    finished: false,
+  const activeLoadsCountRef = useRef(0);
+
+  // Pointer interaction state for clicking & dragging models on the checkerboard
+  const pointerStateRef = useRef<{
+    pointerId: number | null;
+    instanceId: string | null;
+    startClientX: number;
+    startClientY: number;
+    isDragging: boolean;
+    offsetX: number;
+    offsetZ: number;
+    hoveredId: string | null;
+    emptyDownX: number;
+    emptyDownY: number;
+    emptyPointerId: number | null;
+  }>({
+    pointerId: null,
+    instanceId: null,
+    startClientX: 0,
+    startClientY: 0,
+    isDragging: false,
+    offsetX: 0,
+    offsetZ: 0,
+    hoveredId: null,
+    emptyDownX: 0,
+    emptyDownY: 0,
+    emptyPointerId: null,
   });
 
-  comboLoopRef.current = comboLoop;
-
-  // Sync play/pause state to active action(s) without resetting the scene
+  // Hide 3D drop marker whenever catalog drag ends
   useEffect(() => {
-    const queue = comboQueueRef.current;
-    if (queue.length > 0) {
-      if (isPlaying && comboFinishedRef.current) {
-        // Restart play-once combo cleanly from step 0 when user hits Play after completion
-        comboFinishedRef.current = false;
-        const first = queue[0];
-        queue.forEach((item) => {
-          item.action.stop();
-          item.action.paused = false;
-        });
-        first.action.reset();
-        first.action.setEffectiveTimeScale(1);
-        first.action.setEffectiveWeight(1);
-        first.action.paused = false;
-        first.action.play();
-        activeActionRef.current = first.action;
-        comboStepRef.current = 0;
-        lastReportedRef.current = { step: -1, pct: -1, finished: false };
-        return;
+    if (!draggingModelFromCatalog) {
+      setIsDragOverStage(false);
+      if (sharedResourcesRef.current) {
+        sharedResourcesRef.current.dropMarker.visible = false;
       }
-
-      for (const item of queue) {
-        item.action.paused = !isPlaying;
-      }
-      const cur = activeActionRef.current;
-      if (cur && isPlaying && !cur.isRunning()) {
-        cur.play();
-      }
-      return;
     }
+  }, [draggingModelFromCatalog]);
 
-    const action = activeActionRef.current;
-    if (!action) return;
-    action.paused = !isPlaying;
-    if (isPlaying && !action.isRunning()) {
-      action.play();
-    }
-  }, [isPlaying]);
-
-  // Dynamically update loop mode for active combo without reloading assets
+  // Update visual selection rings whenever selectedInstanceId changes
   useEffect(() => {
-    const queue = comboQueueRef.current;
-    const mixer = mixerRef.current;
-    if (!mixer || queue.length === 0) return;
+    const hoveredId = pointerStateRef.current.hoveredId;
+    runtimeMapRef.current.forEach((rt) => {
+      const isSelected = rt.instanceId === selectedInstanceId;
+      const isHovered = rt.instanceId === hoveredId;
+      rt.selectionRing.visible = isSelected || isHovered;
+      rt.selectionRingMat.opacity = isSelected ? 0.92 : 0.42;
+      rt.selectionRingMat.color.setHex(isSelected ? 0x38bdf8 : 0xe2e8f0);
+    });
+  }, [selectedInstanceId]);
 
-    if (queue.length === 1) {
-      const only = queue[0];
-      only.action.setLoop(comboLoop ? THREE.LoopRepeat : THREE.LoopOnce, comboLoop ? Infinity : 1);
-      only.action.clampWhenFinished = !comboLoop;
-      if (comboLoop && comboFinishedRef.current) {
-        comboFinishedRef.current = false;
-        only.action.reset();
-        only.action.paused = !isPlayingRef.current;
-        only.action.play();
+  // Sync play/pause across all instances when globalIsPlaying changes
+  useEffect(() => {
+    runtimeMapRef.current.forEach((rt) => {
+      if (!rt.activeAction) return;
+      const shouldPlay = globalIsPlaying && rt.isPlaying;
+      rt.activeAction.paused = !shouldPlay;
+      if (shouldPlay && !rt.activeAction.isRunning()) {
+        rt.activeAction.play();
       }
-    } else if (comboLoop && comboFinishedRef.current) {
-      comboFinishedRef.current = false;
-      const prev = activeActionRef.current;
-      const first = queue[0];
-      first.action.reset();
-      first.action.setEffectiveTimeScale(1);
-      first.action.setEffectiveWeight(1);
-      first.action.paused = !isPlayingRef.current;
-      first.action.play();
-      if (prev && prev !== first.action && isPlayingRef.current) {
-        prev.crossFadeTo(first.action, Math.min(CROSSFADE_DURATION, first.duration * 0.35), false);
-      } else if (prev && prev !== first.action) {
-        prev.stop();
-      }
-      activeActionRef.current = first.action;
-      comboStepRef.current = 0;
-    }
-  }, [comboLoop]);
+    });
+  }, [globalIsPlaying]);
 
   // Reset camera & orbit target on explicit user action
   useEffect(() => {
@@ -377,7 +403,7 @@ export default function StageViewer({
     emitCameraRef.current?.(true);
   }, [resetCameraTick]);
 
-  // Initialize WebGLRenderer, studio lighting, environment, and animation loop once
+  // Initialize WebGLRenderer, studio lighting, enlarged checkerboard, pointer picking/dragging, and render loop
   useEffect(() => {
     const container = mountRef.current;
     if (!container) return;
@@ -401,7 +427,9 @@ export default function StageViewer({
     renderer.domElement.style.display = 'block';
     renderer.domElement.style.width = '100%';
     renderer.domElement.style.height = '100%';
+    renderer.domElement.style.touchAction = 'none';
     container.appendChild(renderer.domElement);
+    rendererRef.current = renderer;
 
     const handleContextLost = (event: Event) => {
       event.preventDefault();
@@ -415,7 +443,7 @@ export default function StageViewer({
 
     const scene = new THREE.Scene();
     scene.background = new THREE.Color(0x1e222b);
-    scene.fog = new THREE.FogExp2(0x1e222b, 0.045);
+    scene.fog = new THREE.FogExp2(0x1e222b, 0.014);
     sceneRef.current = scene;
 
     // Procedural studio environment map for realistic PBR reflections
@@ -424,7 +452,7 @@ export default function StageViewer({
     scene.environment = envTarget.texture;
     pmremGenerator.dispose();
 
-    const camera = new THREE.PerspectiveCamera(DEFAULT_CAMERA_FOV, width / height, 0.1, 100);
+    const camera = new THREE.PerspectiveCamera(DEFAULT_CAMERA_FOV, width / height, 0.1, 220);
     camera.position.copy(DEFAULT_CAMERA_POS);
     cameraRef.current = camera;
 
@@ -512,34 +540,34 @@ export default function StageViewer({
     controls.addEventListener('change', handleControlsChange);
     pushCameraSnapshot(true);
 
-    // Balanced three-point studio lighting (warm key, cool fill, crisp rim)
+    // Balanced three-point studio lighting covering enlarged 24m x 24m board
     const hemiLight = new THREE.HemisphereLight(0xdce8ff, 0x232834, 0.95);
     scene.add(hemiLight);
 
     const keyLight = new THREE.DirectionalLight(0xfff6ea, 2.2);
-    keyLight.position.set(3.2, 6.2, 4.2);
+    keyLight.position.set(8.5, 16, 10.5);
     keyLight.castShadow = !isSoftwareGl;
     keyLight.shadow.mapSize.set(2048, 2048);
-    keyLight.shadow.camera.left = -2.6;
-    keyLight.shadow.camera.right = 2.6;
-    keyLight.shadow.camera.top = 2.6;
-    keyLight.shadow.camera.bottom = -2.6;
-    keyLight.shadow.camera.near = 0.5;
-    keyLight.shadow.camera.far = 16;
+    keyLight.shadow.camera.left = -14;
+    keyLight.shadow.camera.right = 14;
+    keyLight.shadow.camera.top = 14;
+    keyLight.shadow.camera.bottom = -14;
+    keyLight.shadow.camera.near = 1;
+    keyLight.shadow.camera.far = 42;
     keyLight.shadow.bias = -0.0005;
-    keyLight.shadow.normalBias = 0.02;
+    keyLight.shadow.normalBias = 0.025;
     scene.add(keyLight);
 
     const rimLight = new THREE.DirectionalLight(0xcfe0ff, 1.35);
-    rimLight.position.set(-2.6, 3.6, -4.2);
+    rimLight.position.set(-7.5, 8.0, -10.5);
     scene.add(rimLight);
 
-    // Studio checkerboard square floor stage + soft contact grounding shadow
+    // Enlarged 24m x 24m studio checkerboard stage (32 x 32 alternating 0.75m tiles)
     const floorTex = createCheckerboardFloorTexture(
-      8,
+      16,
       renderer.capabilities.getMaxAnisotropy()
     );
-    const floorGeo = new THREE.PlaneGeometry(8, 8);
+    const floorGeo = new THREE.PlaneGeometry(CHECKERBOARD_SIZE, CHECKERBOARD_SIZE);
     floorGeo.rotateX(-Math.PI / 2);
     const floorMat = new THREE.MeshStandardMaterial({
       map: floorTex,
@@ -549,6 +577,29 @@ export default function StageViewer({
     const floorMesh = new THREE.Mesh(floorGeo, floorMat);
     floorMesh.receiveShadow = true;
     scene.add(floorMesh);
+
+    // Crisp subtle perimeter frame around the checkerboard edge
+    const borderGeo = new THREE.EdgesGeometry(
+      new THREE.BoxGeometry(CHECKERBOARD_SIZE, 0.04, CHECKERBOARD_SIZE)
+    );
+    const borderMat = new THREE.LineBasicMaterial({
+      color: 0x4b5568,
+      transparent: true,
+      opacity: 0.55,
+    });
+    const borderLines = new THREE.LineSegments(borderGeo, borderMat);
+    borderLines.position.y = -0.015;
+    scene.add(borderLines);
+
+    // Shared per-instance geometries & materials (contact shadow, hit proxy, selection ring)
+    const hitProxyGeo = new THREE.CylinderGeometry(0.46, 0.46, 1.9, 12);
+    hitProxyGeo.translate(0, 0.95, 0);
+    const hitProxyMat = new THREE.MeshBasicMaterial({
+      colorWrite: false,
+      depthWrite: false,
+      transparent: true,
+      opacity: 0,
+    });
 
     const contactTex = createContactShadowTexture();
     const contactGeo = new THREE.PlaneGeometry(1.75, 1.75);
@@ -562,11 +613,235 @@ export default function StageViewer({
       polygonOffsetFactor: -1,
       polygonOffsetUnits: -1,
     });
-    const contactPlane = new THREE.Mesh(contactGeo, contactMat);
-    contactPlane.position.y = 0.003;
-    scene.add(contactPlane);
+
+    const ringGeo = new THREE.RingGeometry(0.54, 0.63, 48);
+    ringGeo.rotateX(-Math.PI / 2);
+
+    // 3D drop target marker shown while dragging a model from the preview window over the board
+    const dropMarker = new THREE.Group();
+    dropMarker.visible = false;
+    const dropOuterGeo = new THREE.RingGeometry(0.56, 0.66, 48);
+    dropOuterGeo.rotateX(-Math.PI / 2);
+    const dropOuterMat = new THREE.MeshBasicMaterial({
+      color: 0x38bdf8,
+      transparent: true,
+      opacity: 0.92,
+      depthWrite: false,
+      side: THREE.DoubleSide,
+    });
+    const dropOuter = new THREE.Mesh(dropOuterGeo, dropOuterMat);
+    dropOuter.position.y = 0.012;
+    const dropFillGeo = new THREE.CircleGeometry(0.56, 40);
+    dropFillGeo.rotateX(-Math.PI / 2);
+    const dropFillMat = new THREE.MeshBasicMaterial({
+      color: 0x38bdf8,
+      transparent: true,
+      opacity: 0.16,
+      depthWrite: false,
+    });
+    const dropFill = new THREE.Mesh(dropFillGeo, dropFillMat);
+    dropFill.position.y = 0.01;
+    dropMarker.add(dropFill, dropOuter);
+    scene.add(dropMarker);
+
+    sharedResourcesRef.current = {
+      hitProxyGeo,
+      hitProxyMat,
+      contactGeo,
+      contactMat,
+      ringGeo,
+      dropMarker,
+    };
 
     loaderRef.current = new GLTFLoader();
+
+    // Pointer raycasting helpers
+    const setNdcFromClient = (clientX: number, clientY: number) => {
+      const rect = renderer.domElement.getBoundingClientRect();
+      _ndc.x = ((clientX - rect.left) / rect.width) * 2 - 1;
+      _ndc.y = -((clientY - rect.top) / rect.height) * 2 + 1;
+    };
+
+    const pickInstanceAt = (clientX: number, clientY: number): RuntimeInstance | null => {
+      setNdcFromClient(clientX, clientY);
+      _raycaster.setFromCamera(_ndc, camera);
+      const proxies: THREE.Object3D[] = [];
+      runtimeMapRef.current.forEach((rt) => {
+        if (rt.rootGroup.visible) {
+          proxies.push(rt.hitProxy);
+        }
+      });
+      if (proxies.length === 0) return null;
+      const hits = _raycaster.intersectObjects(proxies, false);
+      if (hits.length === 0) return null;
+      const hitId = hits[0].object.userData.instanceId as string | undefined;
+      return hitId ? runtimeMapRef.current.get(hitId) ?? null : null;
+    };
+
+    const intersectGroundAt = (clientX: number, clientY: number, out: THREE.Vector3): boolean => {
+      setNdcFromClient(clientX, clientY);
+      _raycaster.setFromCamera(_ndc, camera);
+      return _raycaster.ray.intersectPlane(_groundPlane, out) !== null;
+    };
+
+    const refreshRingVisuals = () => {
+      const selId = selectedInstanceIdRef.current;
+      const hovId = pointerStateRef.current.hoveredId;
+      const dragId = pointerStateRef.current.isDragging
+        ? pointerStateRef.current.instanceId
+        : null;
+      runtimeMapRef.current.forEach((rt) => {
+        const isDrag = rt.instanceId === dragId;
+        const isSel = rt.instanceId === selId;
+        const isHov = rt.instanceId === hovId;
+        rt.selectionRing.visible = isDrag || isSel || isHov;
+        if (isDrag || isSel) {
+          rt.selectionRingMat.color.setHex(0x38bdf8);
+          rt.selectionRingMat.opacity = isDrag ? 1.0 : 0.92;
+        } else {
+          rt.selectionRingMat.color.setHex(0xe2e8f0);
+          rt.selectionRingMat.opacity = 0.42;
+        }
+      });
+    };
+
+    let lastHoverCheckTime = 0;
+
+    const handlePointerDown = (event: PointerEvent) => {
+      if (event.button !== 0) return; // left-click / primary touch only
+      const hit = pickInstanceAt(event.clientX, event.clientY);
+      const ps = pointerStateRef.current;
+
+      if (hit) {
+        ps.pointerId = event.pointerId;
+        ps.instanceId = hit.instanceId;
+        ps.startClientX = event.clientX;
+        ps.startClientY = event.clientY;
+        ps.isDragging = false;
+        ps.emptyPointerId = null;
+
+        if (intersectGroundAt(event.clientX, event.clientY, _hitPoint)) {
+          ps.offsetX = hit.rootGroup.position.x - _hitPoint.x;
+          ps.offsetZ = hit.rootGroup.position.z - _hitPoint.z;
+        } else {
+          ps.offsetX = 0;
+          ps.offsetZ = 0;
+        }
+
+        // Pause OrbitControls immediately so dragging moves the model instead of rotating camera
+        controls.enabled = false;
+        try {
+          renderer.domElement.setPointerCapture(event.pointerId);
+        } catch {
+          // ignore if capture is unavailable
+        }
+        renderer.domElement.style.cursor = 'grabbing';
+      } else {
+        ps.pointerId = null;
+        ps.instanceId = null;
+        ps.isDragging = false;
+        ps.emptyPointerId = event.pointerId;
+        ps.emptyDownX = event.clientX;
+        ps.emptyDownY = event.clientY;
+      }
+    };
+
+    const handlePointerMove = (event: PointerEvent) => {
+      const ps = pointerStateRef.current;
+      if (ps.pointerId === event.pointerId && ps.instanceId) {
+        const rt = runtimeMapRef.current.get(ps.instanceId);
+        if (!rt) return;
+
+        const distPx = Math.hypot(
+          event.clientX - ps.startClientX,
+          event.clientY - ps.startClientY
+        );
+        if (!ps.isDragging && distPx > DRAG_THRESHOLD_PX) {
+          ps.isDragging = true;
+          refreshRingVisuals();
+        }
+
+        if (ps.isDragging && intersectGroundAt(event.clientX, event.clientY, _hitPoint)) {
+          const nextX = clampToBoard(_hitPoint.x + ps.offsetX);
+          const nextZ = clampToBoard(_hitPoint.z + ps.offsetZ);
+          rt.rootGroup.position.set(nextX, 0, nextZ);
+        }
+        return;
+      }
+
+      // Throttled hover raycast for grab cursor & subtle floor hover ring
+      const now = performance.now();
+      if (now - lastHoverCheckTime < 40) return;
+      lastHoverCheckTime = now;
+
+      const hovered = pickInstanceAt(event.clientX, event.clientY);
+      const nextHovId = hovered?.instanceId ?? null;
+      if (nextHovId !== ps.hoveredId) {
+        ps.hoveredId = nextHovId;
+        renderer.domElement.style.cursor = nextHovId ? 'grab' : '';
+        refreshRingVisuals();
+      }
+    };
+
+    const finishPointerInteraction = (event: PointerEvent, cancelled: boolean) => {
+      const ps = pointerStateRef.current;
+
+      if (ps.pointerId === event.pointerId && ps.instanceId) {
+        const targetId = ps.instanceId;
+        const wasDragging = ps.isDragging;
+        ps.pointerId = null;
+        ps.instanceId = null;
+        ps.isDragging = false;
+
+        controls.enabled = true;
+        try {
+          if (renderer.domElement.hasPointerCapture(event.pointerId)) {
+            renderer.domElement.releasePointerCapture(event.pointerId);
+          }
+        } catch {
+          // ignore
+        }
+
+        const rt = runtimeMapRef.current.get(targetId);
+        if (wasDragging && rt) {
+          onMoveInstanceRef.current(targetId, {
+            x: rt.rootGroup.position.x,
+            z: rt.rootGroup.position.z,
+          });
+        } else if (!cancelled && rt) {
+          // Single click on model -> select & open action tag above model
+          onSelectInstanceRef.current(targetId);
+        }
+
+        const hovered = pickInstanceAt(event.clientX, event.clientY);
+        ps.hoveredId = hovered?.instanceId ?? null;
+        renderer.domElement.style.cursor = ps.hoveredId ? 'grab' : '';
+        refreshRingVisuals();
+        return;
+      }
+
+      if (ps.emptyPointerId === event.pointerId) {
+        ps.emptyPointerId = null;
+        if (!cancelled) {
+          const distPx = Math.hypot(
+            event.clientX - ps.emptyDownX,
+            event.clientY - ps.emptyDownY
+          );
+          if (distPx <= DRAG_THRESHOLD_PX && selectedInstanceIdRef.current !== null) {
+            onSelectInstanceRef.current(null);
+          }
+        }
+      }
+    };
+
+    const handlePointerUp = (event: PointerEvent) => finishPointerInteraction(event, false);
+    const handlePointerCancel = (event: PointerEvent) => finishPointerInteraction(event, true);
+
+    // Attach pointerdown in capture phase so we intercept model drags before OrbitControls grabs the event
+    renderer.domElement.addEventListener('pointerdown', handlePointerDown, { capture: true });
+    window.addEventListener('pointermove', handlePointerMove);
+    window.addEventListener('pointerup', handlePointerUp);
+    window.addEventListener('pointercancel', handlePointerCancel);
 
     const handleResize = () => {
       if (disposed) return;
@@ -606,82 +881,76 @@ export default function StageViewer({
       timerId = window.setTimeout(poll, 5);
     };
 
+    const updateFloatingPopoverPosition = () => {
+      const anchorEl = popoverAnchorRefMirror.current?.current;
+      if (!anchorEl) return;
+
+      const selId = selectedInstanceIdRef.current;
+      const ps = pointerStateRef.current;
+      const isDraggingSelected = ps.isDragging && ps.instanceId === selId;
+      const rt = selId ? runtimeMapRef.current.get(selId) : undefined;
+
+      if (!rt || !rt.rootGroup.visible || isDraggingSelected) {
+        anchorEl.style.opacity = '0';
+        anchorEl.style.pointerEvents = 'none';
+        return;
+      }
+
+      _anchorWorld.set(
+        rt.rootGroup.position.x,
+        TARGET_HEIGHT + 0.16,
+        rt.rootGroup.position.z
+      );
+      _anchorWorld.project(camera);
+
+      // Hide when behind camera
+      if (_anchorWorld.z < -1 || _anchorWorld.z > 1) {
+        anchorEl.style.opacity = '0';
+        anchorEl.style.pointerEvents = 'none';
+        return;
+      }
+
+      const rect = container.getBoundingClientRect();
+      const screenX = (_anchorWorld.x * 0.5 + 0.5) * rect.width;
+      const screenY = (-_anchorWorld.y * 0.5 + 0.5) * rect.height;
+
+      const popW = anchorEl.offsetWidth || 196;
+      const popH = anchorEl.offsetHeight || 88;
+
+      const left = Math.max(12, Math.min(screenX - popW / 2, rect.width - popW - 12));
+      const top = Math.max(14, Math.min(screenY - popH - 10, rect.height - popH - 96));
+
+      anchorEl.style.transform = `translate3d(${Math.round(left)}px, ${Math.round(top)}px, 0)`;
+      anchorEl.style.opacity = '1';
+      anchorEl.style.pointerEvents = 'auto';
+    };
+
     const tick = () => {
       if (disposed) return;
       const now = performance.now();
       const dt = Math.min(Math.max((now - lastTime) / 1000, 0), 0.05);
       lastTime = now;
 
-      if (mixerRef.current) {
-        mixerRef.current.update(dt);
-
-        const queue = comboQueueRef.current;
-        if (queue.length > 0 && isPlayingRef.current) {
-          const idx = comboStepRef.current;
-          const cur = queue[idx];
-          if (cur && cur.duration > 0) {
-            if (queue.length === 1) {
-              if (!comboLoopRef.current && cur.action.time >= cur.duration - 1e-3) {
-                comboFinishedRef.current = true;
-              }
-            } else if (!comboFinishedRef.current) {
-              const hasNext = idx + 1 < queue.length || comboLoopRef.current;
-              if (hasNext) {
-                const nextIdx = (idx + 1) % queue.length;
-                const next = queue[nextIdx];
-                const fadeDuration = Math.min(
-                  CROSSFADE_DURATION,
-                  cur.duration * 0.35,
-                  next.duration * 0.35
-                );
-                if (cur.action.time >= Math.max(0, cur.duration - fadeDuration)) {
-                  next.action.reset();
-                  next.action.setEffectiveTimeScale(1);
-                  next.action.setEffectiveWeight(1);
-                  next.action.paused = false;
-                  next.action.play();
-                  cur.action.crossFadeTo(next.action, fadeDuration, false);
-                  activeActionRef.current = next.action;
-                  comboStepRef.current = nextIdx;
-                }
-              } else if (cur.action.time >= cur.duration - 1e-3) {
-                comboFinishedRef.current = true;
-              }
-            }
-
-            const activeIdx = comboStepRef.current;
-            const activeEntry = queue[activeIdx];
-            if (activeEntry && activeEntry.duration > 0) {
-              const rawProgress = activeEntry.action.time / activeEntry.duration;
-              const stepProgress = comboFinishedRef.current
-                ? 1
-                : Math.min(1, Math.max(0, rawProgress >= 1 ? rawProgress % 1 || 1 : rawProgress));
-              const pct = Math.round(stepProgress * 50);
-              const last = lastReportedRef.current;
-              if (
-                last.step !== activeIdx ||
-                last.pct !== pct ||
-                last.finished !== comboFinishedRef.current
-              ) {
-                lastReportedRef.current = {
-                  step: activeIdx,
-                  pct,
-                  finished: comboFinishedRef.current,
-                };
-                onComboStatusChangeRef.current?.({
-                  stepIndex: activeIdx,
-                  totalSteps: queue.length,
-                  animationName: activeEntry.animationName,
-                  stepProgress,
-                  isFinished: comboFinishedRef.current,
-                });
-              }
-            }
-          }
+      runtimeMapRef.current.forEach((rt) => {
+        if (rt.mixer) {
+          rt.mixer.update(dt);
         }
-      }
+        const rotDiff = rt.targetRotationY - rt.rootGroup.rotation.y;
+        if (Math.abs(rotDiff) > 5e-4) {
+          rt.rootGroup.rotation.y = THREE.MathUtils.damp(
+            rt.rootGroup.rotation.y,
+            rt.targetRotationY,
+            14,
+            dt
+          );
+        } else if (rotDiff !== 0) {
+          rt.rootGroup.rotation.y = rt.targetRotationY;
+        }
+      });
+
       controls.update();
       renderer.render(scene, camera);
+      updateFloatingPopoverPosition();
 
       if (isSoftwareGl) {
         afterDraw(tick);
@@ -694,6 +963,7 @@ export default function StageViewer({
 
     const modelCache = modelCacheRef.current;
     const animCache = animCacheRef.current;
+    const runtimeMap = runtimeMapRef.current;
 
     return () => {
       disposed = true;
@@ -703,38 +973,53 @@ export default function StageViewer({
       resizeObserver.disconnect();
       window.removeEventListener('resize', handleResize);
       controls.removeEventListener('change', handleControlsChange);
+      renderer.domElement.removeEventListener('pointerdown', handlePointerDown, {
+        capture: true,
+      });
+      window.removeEventListener('pointermove', handlePointerMove);
+      window.removeEventListener('pointerup', handlePointerUp);
+      window.removeEventListener('pointercancel', handlePointerCancel);
       renderer.domElement.removeEventListener('webglcontextlost', handleContextLost);
       renderer.domElement.removeEventListener('webglcontextrestored', handleContextRestored);
 
       controls.dispose();
       cameraRef.current = null;
       controlsRef.current = null;
+      rendererRef.current = null;
       emitCameraRef.current = null;
-      if (mixerRef.current) {
-        mixerRef.current.stopAllAction();
-        mixerRef.current = null;
-      }
-      if (activeModelObjRef.current) {
-        scene.remove(activeModelObjRef.current);
-        activeModelObjRef.current = null;
-      }
-      activeModelIdRef.current = null;
-      activeAnimKeyRef.current = null;
-      activeActionRef.current = null;
-      comboQueueRef.current = [];
+
+      runtimeMap.forEach((rt) => {
+        rt.abortController?.abort();
+        rt.mixer?.stopAllAction();
+        rt.selectionRingMat.dispose();
+        scene.remove(rt.rootGroup);
+      });
+      runtimeMap.clear();
 
       modelCache.forEach((gltf) => disposeObjectResources(gltf.scene));
       modelCache.clear();
+      modelInflightRef.current.clear();
       animCache.clear();
-      boundClipCacheRef.current.clear();
+      animInflightRef.current.clear();
 
       envTarget.dispose();
       floorTex.dispose();
       floorGeo.dispose();
       floorMat.dispose();
+      borderGeo.dispose();
+      borderMat.dispose();
+      hitProxyGeo.dispose();
+      hitProxyMat.dispose();
       contactTex.dispose();
       contactGeo.dispose();
       contactMat.dispose();
+      ringGeo.dispose();
+      dropOuterGeo.dispose();
+      dropOuterMat.dispose();
+      dropFillGeo.dispose();
+      dropFillMat.dispose();
+      sharedResourcesRef.current = null;
+
       renderer.dispose();
       sceneRef.current = null;
 
@@ -744,309 +1029,403 @@ export default function StageViewer({
     };
   }, []);
 
-  // Load & bind model and animation (or combo sequence) whenever selection changes
+  // Reconcile React `instances` array with live Three.js runtime instances
   useEffect(() => {
     const scene = sceneRef.current;
     const loader = loaderRef.current;
-    if (!scene || !loader) return;
+    const shared = sharedResourcesRef.current;
+    if (!scene || !loader || !shared) return;
 
-    const isComboMode = Boolean(comboAssets && comboAssets.length > 0);
-    const animKey = isComboMode
-      ? `combo:${comboAssets!.map((a) => a.url).join('|')}`
-      : animationAsset
-        ? `single:${animationAsset.url}`
-        : null;
+    const runtimeMap = runtimeMapRef.current;
+    const desiredIds = new Set(instances.map((inst) => inst.instanceId));
 
-    const needsModelSwap = activeModelIdRef.current !== modelAsset.url;
-    const needsAnimSwap =
-      activeAnimKeyRef.current !== animKey ||
-      (Boolean(animKey) && lastReplayTickRef.current !== replayTick);
+    // 1. Remove instances that are no longer in the scene
+    runtimeMap.forEach((rt, id) => {
+      if (!desiredIds.has(id)) {
+        rt.abortController?.abort();
+        rt.mixer?.stopAllAction();
+        rt.selectionRingMat.dispose();
+        scene.remove(rt.rootGroup);
+        runtimeMap.delete(id);
+      }
+    });
 
-    if (!needsModelSwap && !needsAnimSwap) {
+    const loadModelGlb = (asset: ModelAsset): Promise<GLTF> => {
+      const cached = modelCacheRef.current.get(asset.url);
+      if (cached) return Promise.resolve(cached);
+      const existing = modelInflightRef.current.get(asset.url);
+      if (existing) return existing;
+
+      const promise = (async () => {
+        const { buffer } = await loadGlbBinaryWithCache(asset, {
+          onProgress: (info) => {
+            onDownloadProgressRef.current?.(info);
+          },
+        });
+        const gltf = await loader.parseAsync(buffer, '');
+        modelCacheRef.current.set(asset.url, gltf);
+        return gltf;
+      })().finally(() => {
+        modelInflightRef.current.delete(asset.url);
+      });
+
+      modelInflightRef.current.set(asset.url, promise);
+      return promise;
+    };
+
+    const loadAnimationGlb = (asset: AnimationAsset): Promise<CachedAnimation> => {
+      const cached = animCacheRef.current.get(asset.url);
+      if (cached) return Promise.resolve(cached);
+      const existing = animInflightRef.current.get(asset.url);
+      if (existing) return existing;
+
+      const promise = (async () => {
+        const { buffer } = await loadGlbBinaryWithCache(asset, {
+          onProgress: (info) => {
+            onDownloadProgressRef.current?.(info);
+          },
+        });
+        const gltf = await loader.parseAsync(buffer, '');
+        const clip = gltf.animations.find((c) => c.tracks.length > 0);
+        if (!clip) {
+          throw new Error(`动作文件 ${asset.name} 中未包含有效动画轨道`);
+        }
+        const entry: CachedAnimation = {
+          clip,
+          meta: extractAnimationMeta(gltf),
+        };
+        animCacheRef.current.set(asset.url, entry);
+        return entry;
+      })().finally(() => {
+        animInflightRef.current.delete(asset.url);
+      });
+
+      animInflightRef.current.set(asset.url, promise);
+      return promise;
+    };
+
+    // 2. Create or update each instance
+    for (const inst of instances) {
+      let rt = runtimeMap.get(inst.instanceId);
+      if (!rt) {
+        const rootGroup = new THREE.Group();
+        rootGroup.position.set(
+          clampToBoard(inst.position.x),
+          0,
+          clampToBoard(inst.position.z)
+        );
+        rootGroup.rotation.y = inst.rotationY;
+
+        const hitProxy = new THREE.Mesh(shared.hitProxyGeo, shared.hitProxyMat);
+        hitProxy.userData.instanceId = inst.instanceId;
+        rootGroup.add(hitProxy);
+
+        const contactShadow = new THREE.Mesh(shared.contactGeo, shared.contactMat);
+        contactShadow.position.y = 0.003;
+        rootGroup.add(contactShadow);
+
+        const selectionRingMat = new THREE.MeshBasicMaterial({
+          color: 0x38bdf8,
+          transparent: true,
+          opacity: 0.92,
+          depthWrite: false,
+          side: THREE.DoubleSide,
+        });
+        const selectionRing = new THREE.Mesh(shared.ringGeo, selectionRingMat);
+        selectionRing.position.y = 0.008;
+        selectionRing.visible = inst.instanceId === selectedInstanceIdRef.current;
+        rootGroup.add(selectionRing);
+
+        scene.add(rootGroup);
+
+        rt = {
+          instanceId: inst.instanceId,
+          rootGroup,
+          hitProxy,
+          contactShadow,
+          selectionRing,
+          selectionRingMat,
+          modelObj: null,
+          modelUrl: null,
+          modelName: inst.model.name,
+          mixer: null,
+          activeAction: null,
+          animUrl: null,
+          targetRotationY: inst.rotationY,
+          isPlaying: inst.isPlaying,
+          boundClips: new Map(),
+          loadSeq: 0,
+          abortController: null,
+        };
+        runtimeMap.set(inst.instanceId, rt);
+      }
+
+      // Sync position if not currently being dragged by pointer
+      const isCurrentlyDragged =
+        pointerStateRef.current.isDragging &&
+        pointerStateRef.current.instanceId === inst.instanceId;
+      if (!isCurrentlyDragged) {
+        rt.rootGroup.position.set(
+          clampToBoard(inst.position.x),
+          0,
+          clampToBoard(inst.position.z)
+        );
+      }
+      rt.targetRotationY = inst.rotationY;
+
+      // Sync individual play/pause state
+      rt.isPlaying = inst.isPlaying;
+      if (rt.activeAction) {
+        const shouldPlay = globalIsPlayingRef.current && inst.isPlaying;
+        rt.activeAction.paused = !shouldPlay;
+        if (shouldPlay && !rt.activeAction.isRunning()) {
+          rt.activeAction.play();
+        }
+      }
+
+      const desiredModelUrl = inst.model.url;
+      const desiredAnimUrl = inst.animation?.url ?? null;
+      const needsModelSwap = rt.modelUrl !== desiredModelUrl;
+      const needsAnimSwap = rt.animUrl !== desiredAnimUrl;
+
+      if (!needsModelSwap && !needsAnimSwap) {
+        continue;
+      }
+
+      // Trigger async load & bind for this instance
+      const targetRt = rt;
+      const seq = ++targetRt.loadSeq;
+      targetRt.abortController?.abort();
+      const abortController = new AbortController();
+      targetRt.abortController = abortController;
+
+      activeLoadsCountRef.current += 1;
+      onLoadingChangeRef.current?.(true);
+      onErrorRef.current?.(null);
+
+      void (async () => {
+        try {
+          const [modelGltf, animEntry] = await Promise.all([
+            needsModelSwap ? loadModelGlb(inst.model) : Promise.resolve(null),
+            desiredAnimUrl && inst.animation
+              ? loadAnimationGlb(inst.animation)
+              : Promise.resolve(null),
+          ]);
+
+          if (
+            seq !== targetRt.loadSeq ||
+            abortController.signal.aborted ||
+            !runtimeMapRef.current.has(inst.instanceId)
+          ) {
+            return;
+          }
+
+          if (needsModelSwap && modelGltf) {
+            if (targetRt.mixer) {
+              targetRt.mixer.stopAllAction();
+              targetRt.mixer = null;
+            }
+            if (targetRt.modelObj) {
+              targetRt.rootGroup.remove(targetRt.modelObj);
+              targetRt.modelObj = null;
+            }
+            targetRt.activeAction = null;
+            targetRt.animUrl = null;
+            targetRt.boundClips.clear();
+
+            const clonedModel = SkeletonUtils.clone(modelGltf.scene);
+            normalizeAndGroundModel(clonedModel);
+            captureRestHipsHeight(clonedModel);
+            targetRt.rootGroup.add(clonedModel);
+
+            targetRt.modelObj = clonedModel;
+            targetRt.modelUrl = inst.model.url;
+            targetRt.modelName = inst.model.name;
+            targetRt.mixer = new THREE.AnimationMixer(clonedModel);
+          }
+
+          if (targetRt.modelObj && targetRt.mixer) {
+            const prevAction = targetRt.activeAction;
+            const shouldPlay = globalIsPlayingRef.current && targetRt.isPlaying;
+
+            if (animEntry && inst.animation) {
+              let boundClip = targetRt.boundClips.get(inst.animation.url);
+              if (!boundClip) {
+                boundClip = retargetClipForModel(
+                  animEntry.clip,
+                  targetRt.modelObj,
+                  targetRt.modelName,
+                  animEntry.meta
+                );
+                targetRt.boundClips.set(inst.animation.url, boundClip);
+              }
+
+              const nextAction = targetRt.mixer.clipAction(boundClip);
+              nextAction.setLoop(THREE.LoopRepeat, Infinity);
+
+              if (prevAction && prevAction !== nextAction && shouldPlay) {
+                nextAction.reset();
+                nextAction.setEffectiveTimeScale(1);
+                nextAction.setEffectiveWeight(1);
+                nextAction.paused = false;
+                nextAction.play();
+                prevAction.crossFadeTo(nextAction, CROSSFADE_DURATION, false);
+              } else {
+                if (prevAction && prevAction !== nextAction) {
+                  prevAction.stop();
+                }
+                nextAction.reset();
+                nextAction.setEffectiveTimeScale(1);
+                nextAction.setEffectiveWeight(1);
+                nextAction.play();
+                nextAction.paused = !shouldPlay;
+                if (!shouldPlay) {
+                  targetRt.mixer.update(0);
+                }
+              }
+
+              targetRt.activeAction = nextAction;
+              targetRt.animUrl = inst.animation.url;
+            } else {
+              // Return to rest pose cleanly by stopping active action and re-cloning rest pose if needed
+              if (prevAction) {
+                prevAction.stop();
+                targetRt.activeAction = null;
+              }
+              if (targetRt.animUrl !== null) {
+                // Re-clone rest pose from cache so bones snap back cleanly to T-pose/rest pose
+                const cachedGltf = targetRt.modelUrl
+                  ? modelCacheRef.current.get(targetRt.modelUrl)
+                  : null;
+                if (cachedGltf) {
+                  targetRt.mixer.stopAllAction();
+                  targetRt.rootGroup.remove(targetRt.modelObj);
+                  const freshRest = SkeletonUtils.clone(cachedGltf.scene);
+                  normalizeAndGroundModel(freshRest);
+                  captureRestHipsHeight(freshRest);
+                  targetRt.rootGroup.add(freshRest);
+                  targetRt.modelObj = freshRest;
+                  targetRt.boundClips.clear();
+                  targetRt.mixer = new THREE.AnimationMixer(freshRest);
+                }
+              }
+              targetRt.animUrl = null;
+            }
+          }
+        } catch (err) {
+          if ((err as Error)?.name === 'AbortError' || seq !== targetRt.loadSeq) {
+            return;
+          }
+          const msg = err instanceof Error ? err.message : '资源加载失败';
+          console.error('StageViewer load error:', err);
+          onErrorRef.current?.(msg);
+        } finally {
+          activeLoadsCountRef.current = Math.max(0, activeLoadsCountRef.current - 1);
+          if (activeLoadsCountRef.current === 0) {
+            onDownloadProgressRef.current?.(null);
+            onLoadingChangeRef.current?.(false);
+          }
+        }
+      })();
+    }
+  }, [instances]);
+
+  // Compute checkerboard drop point from screen drag coordinates
+  const getDropBoardPosition = (
+    clientX: number,
+    clientY: number
+  ): { x: number; z: number } | null => {
+    const camera = cameraRef.current;
+    const renderer = rendererRef.current;
+    if (!camera || !renderer) return null;
+
+    const rect = renderer.domElement.getBoundingClientRect();
+    _ndc.x = ((clientX - rect.left) / rect.width) * 2 - 1;
+    _ndc.y = -((clientY - rect.top) / rect.height) * 2 + 1;
+    _raycaster.setFromCamera(_ndc, camera);
+    const hit = _raycaster.ray.intersectPlane(_groundPlane, _hitPoint);
+    if (!hit) return null;
+    return {
+      x: clampToBoard(_hitPoint.x),
+      z: clampToBoard(_hitPoint.z),
+    };
+  };
+
+  const handleDragOver = (event: React.DragEvent<HTMLDivElement>) => {
+    const hasModelPayload =
+      Boolean(draggingModelFromCatalog) ||
+      event.dataTransfer.types.includes('application/x-cubebox-model-index');
+    if (!hasModelPayload) return;
+
+    event.preventDefault();
+    event.dataTransfer.dropEffect = 'copy';
+    setIsDragOverStage(true);
+
+    const pos = getDropBoardPosition(event.clientX, event.clientY);
+    if (sharedResourcesRef.current) {
+      if (pos) {
+        sharedResourcesRef.current.dropMarker.position.set(pos.x, 0, pos.z);
+        sharedResourcesRef.current.dropMarker.visible = true;
+      } else {
+        sharedResourcesRef.current.dropMarker.visible = false;
+      }
+    }
+  };
+
+  const handleDragLeave = (event: React.DragEvent<HTMLDivElement>) => {
+    if (event.currentTarget.contains(event.relatedTarget as Node | null)) {
       return;
     }
+    setIsDragOverStage(false);
+    if (sharedResourcesRef.current) {
+      sharedResourcesRef.current.dropMarker.visible = false;
+    }
+  };
 
-    lastReplayTickRef.current = replayTick;
+  const handleDrop = (event: React.DragEvent<HTMLDivElement>) => {
+    event.preventDefault();
+    setIsDragOverStage(false);
+    if (sharedResourcesRef.current) {
+      sharedResourcesRef.current.dropMarker.visible = false;
+    }
 
-    const seq = ++loadSeqRef.current;
-    const abortController = new AbortController();
-    onLoadingChangeRef.current?.(true);
-    onDownloadProgressRef.current?.(null);
-    onErrorRef.current?.(null);
+    const rawIdx = event.dataTransfer.getData('application/x-cubebox-model-index');
+    const parsedFromTransfer = rawIdx !== '' ? Number.parseInt(rawIdx, 10) : Number.NaN;
+    const resolvedIdx = Number.isFinite(parsedFromTransfer)
+      ? parsedFromTransfer
+      : typeof draggingModelIndex === 'number'
+        ? draggingModelIndex
+        : -1;
+    if (resolvedIdx < 0) return;
 
-    const loadModelGlb = async (asset: ModelAsset): Promise<GLTF> => {
-      const cached = modelCacheRef.current.get(asset.url);
-      if (cached) return cached;
-      const { buffer } = await loadGlbBinaryWithCache(asset, {
-        signal: abortController.signal,
-        onProgress: (info) => {
-          if (seq === loadSeqRef.current) {
-            onDownloadProgressRef.current?.(info);
-          }
-        },
-      });
-      if (seq !== loadSeqRef.current) {
-        throw new DOMException('加载已切换', 'AbortError');
-      }
-      const gltf = await loader.parseAsync(buffer, '');
-      modelCacheRef.current.set(asset.url, gltf);
-      return gltf;
-    };
-
-    const loadAnimationGlb = async (
-      asset: AnimationAsset,
-      reportProgress: boolean
-    ): Promise<CachedAnimation> => {
-      const cached = animCacheRef.current.get(asset.url);
-      if (cached) return cached;
-      const { buffer } = await loadGlbBinaryWithCache(asset, {
-        signal: abortController.signal,
-        onProgress: (info) => {
-          if (seq === loadSeqRef.current && reportProgress) {
-            onDownloadProgressRef.current?.(info);
-          }
-        },
-      });
-      if (seq !== loadSeqRef.current) {
-        throw new DOMException('加载已切换', 'AbortError');
-      }
-      const gltf = await loader.parseAsync(buffer, '');
-      const clip = gltf.animations.find((c) => c.tracks.length > 0);
-      if (!clip) {
-        throw new Error(`动作文件 ${asset.name} 中未包含有效动画轨道`);
-      }
-      const entry: CachedAnimation = {
-        clip,
-        meta: extractAnimationMeta(gltf),
-      };
-      animCacheRef.current.set(asset.url, entry);
-      return entry;
-    };
-
-    (async () => {
-      try {
-        const targetAnims = isComboMode
-          ? comboAssets!
-          : animationAsset
-            ? [animationAsset]
-            : [];
-        const uniqueAnims = Array.from(
-          new Map(targetAnims.map((a) => [a.url, a])).values()
-        );
-
-        const [modelGltf, ...loadedEntries] = await Promise.all([
-          needsModelSwap ? loadModelGlb(modelAsset) : Promise.resolve(null),
-          ...uniqueAnims.map((a, i) => loadAnimationGlb(a, !needsModelSwap && i === 0)),
-        ]);
-
-        if (seq !== loadSeqRef.current || !sceneRef.current) return;
-
-        const loadedByUrl = new Map<string, CachedAnimation>();
-        uniqueAnims.forEach((a, i) => {
-          loadedByUrl.set(a.url, loadedEntries[i]);
-        });
-
-        let currentModel = activeModelObjRef.current;
-        if (needsModelSwap && modelGltf) {
-          if (mixerRef.current) {
-            mixerRef.current.stopAllAction();
-            mixerRef.current = null;
-          }
-          if (activeModelObjRef.current) {
-            scene.remove(activeModelObjRef.current);
-          }
-          activeActionRef.current = null;
-          activeAnimKeyRef.current = null;
-          comboQueueRef.current = [];
-
-          const clonedModel = SkeletonUtils.clone(modelGltf.scene);
-          normalizeAndGroundModel(clonedModel);
-          captureRestHipsHeight(clonedModel);
-          scene.add(clonedModel);
-
-          activeModelObjRef.current = clonedModel;
-          activeModelIdRef.current = modelAsset.url;
-          currentModel = clonedModel;
-          boundClipCacheRef.current.clear();
-          mixerRef.current = new THREE.AnimationMixer(clonedModel);
-        }
-
-        const mixer = mixerRef.current;
-        if (currentModel && mixer) {
-          const prevAction = activeActionRef.current;
-          const oldQueue = comboQueueRef.current;
-
-          const getBoundClip = (asset: AnimationAsset, entry: CachedAnimation) => {
-            let bound = boundClipCacheRef.current.get(asset.url);
-            if (!bound) {
-              bound = retargetClipForModel(
-                entry.clip,
-                currentModel!,
-                modelAsset.name,
-                entry.meta
-              );
-              boundClipCacheRef.current.set(asset.url, bound);
-            }
-            return bound;
-          };
-
-          if (isComboMode) {
-            const nextQueue: ComboActionEntry[] = targetAnims.map((asset, stepIdx) => {
-              const animEntry = loadedByUrl.get(asset.url)!;
-              const baseBound = getBoundClip(asset, animEntry);
-              const uniqueClip = baseBound.clone();
-              uniqueClip.name = `${baseBound.name}__combo_${stepIdx}`;
-              const action = mixer.clipAction(uniqueClip);
-              if (targetAnims.length === 1) {
-                action.setLoop(
-                  comboLoopRef.current ? THREE.LoopRepeat : THREE.LoopOnce,
-                  comboLoopRef.current ? Infinity : 1
-                );
-                action.clampWhenFinished = !comboLoopRef.current;
-              } else {
-                action.setLoop(THREE.LoopOnce, 1);
-                action.clampWhenFinished = true;
-              }
-              return {
-                action,
-                clip: uniqueClip,
-                duration: Math.max(0.05, uniqueClip.duration),
-                animationName: asset.name,
-              };
-            });
-
-            comboQueueRef.current = nextQueue;
-            comboStepRef.current = 0;
-            comboFinishedRef.current = false;
-            lastReportedRef.current = { step: -1, pct: -1, finished: false };
-
-            const first = nextQueue[0];
-            if (prevAction && prevAction !== first.action && isPlayingRef.current) {
-              first.action.reset();
-              first.action.setEffectiveTimeScale(1);
-              first.action.setEffectiveWeight(1);
-              first.action.paused = false;
-              first.action.play();
-              prevAction.crossFadeTo(first.action, CROSSFADE_DURATION, false);
-            } else {
-              if (prevAction && prevAction !== first.action) {
-                prevAction.stop();
-              }
-              first.action.reset();
-              first.action.setEffectiveTimeScale(1);
-              first.action.setEffectiveWeight(1);
-              first.action.play();
-              first.action.paused = !isPlayingRef.current;
-              if (!isPlayingRef.current) {
-                mixer.update(0);
-              }
-            }
-
-            oldQueue.forEach((item) => {
-              if (item.action !== prevAction) {
-                item.action.stop();
-                mixer.uncacheClip(item.clip);
-              }
-            });
-
-            activeActionRef.current = first.action;
-            activeAnimKeyRef.current = animKey;
-
-            onComboStatusChangeRef.current?.({
-              stepIndex: 0,
-              totalSteps: nextQueue.length,
-              animationName: first.animationName,
-              stepProgress: 0,
-              isFinished: false,
-            });
-          } else if (animationAsset) {
-            comboQueueRef.current = [];
-            comboStepRef.current = 0;
-            comboFinishedRef.current = false;
-            lastReportedRef.current = { step: -1, pct: -1, finished: false };
-            onComboStatusChangeRef.current?.(null);
-
-            const animEntry = loadedByUrl.get(animationAsset.url)!;
-            const boundClip = getBoundClip(animationAsset, animEntry);
-            const nextAction = mixer.clipAction(boundClip);
-            nextAction.setLoop(THREE.LoopRepeat, Infinity);
-
-            if (prevAction && prevAction !== nextAction && isPlayingRef.current) {
-              nextAction.reset();
-              nextAction.setEffectiveTimeScale(1);
-              nextAction.setEffectiveWeight(1);
-              nextAction.paused = false;
-              nextAction.play();
-              prevAction.crossFadeTo(nextAction, CROSSFADE_DURATION, false);
-            } else {
-              if (prevAction && prevAction !== nextAction) {
-                prevAction.stop();
-              }
-              nextAction.reset();
-              nextAction.setEffectiveTimeScale(1);
-              nextAction.setEffectiveWeight(1);
-              nextAction.play();
-              nextAction.paused = !isPlayingRef.current;
-              if (!isPlayingRef.current) {
-                mixer.update(0);
-              }
-            }
-
-            oldQueue.forEach((item) => {
-              if (item.action !== prevAction) {
-                item.action.stop();
-                mixer.uncacheClip(item.clip);
-              }
-            });
-
-            activeActionRef.current = nextAction;
-            activeAnimKeyRef.current = animKey;
-          } else {
-            comboQueueRef.current = [];
-            comboStepRef.current = 0;
-            comboFinishedRef.current = false;
-            lastReportedRef.current = { step: -1, pct: -1, finished: false };
-            onComboStatusChangeRef.current?.(null);
-
-            oldQueue.forEach((item) => {
-              item.action.stop();
-              mixer.uncacheClip(item.clip);
-            });
-            if (activeActionRef.current) {
-              activeActionRef.current.stop();
-              activeActionRef.current = null;
-            }
-            activeAnimKeyRef.current = null;
-          }
-        }
-      } catch (err) {
-        if ((err as Error)?.name === 'AbortError' || seq !== loadSeqRef.current) {
-          return;
-        }
-        const msg = err instanceof Error ? err.message : '资源加载失败';
-        console.error('StageViewer load error:', err);
-        onErrorRef.current?.(msg);
-      } finally {
-        if (seq === loadSeqRef.current) {
-          onDownloadProgressRef.current?.(null);
-          onLoadingChangeRef.current?.(false);
-        }
-      }
-    })();
-
-    return () => {
-      abortController.abort();
-    };
-  }, [modelAsset, animationAsset, comboAssets, replayTick]);
+    const pos = getDropBoardPosition(event.clientX, event.clientY) ?? { x: 0, z: 0 };
+    onDropModelAtPositionRef.current(resolvedIdx, pos);
+  };
 
   return (
-    <div className="relative h-full w-full select-none">
+    <div
+      onDragOver={handleDragOver}
+      onDragLeave={handleDragLeave}
+      onDrop={handleDrop}
+      className="relative h-full w-full select-none"
+    >
       <div ref={mountRef} className="h-full w-full" />
+
+      {isDragOverStage && (
+        <div className="pointer-events-none absolute inset-4 z-10 rounded-xl border-2 border-dashed border-sky-400/55 bg-sky-400/[0.03] transition-opacity">
+          <div className="absolute top-4 left-1/2 -translate-x-1/2 rounded-lg border border-sky-400/35 bg-[#14171f]/95 px-3.5 py-1.5 text-xs font-medium text-sky-200 shadow-lg">
+            松开即可将{draggingModelFromCatalog ? `「${draggingModelFromCatalog.name}」` : '模型'}放置到棋盘
+          </div>
+        </div>
+      )}
+
       {contextLost && (
         <div className="pointer-events-auto absolute inset-0 z-30 flex items-center justify-center bg-[#1e222b]/95 px-6 text-center">
-          <div className="max-w-sm border border-white/10 bg-[#14171f] px-6 py-5 rounded-xl">
+          <div className="max-w-sm rounded-xl border border-white/10 bg-[#14171f] px-6 py-5">
             <p className="text-sm font-medium text-slate-100">3D 渲染上下文暂时中断</p>
-            <p className="mt-1.5 text-xs text-slate-400">正在等待浏览器恢复 WebGL 渲染环境，或请刷新页面重试。</p>
+            <p className="mt-1.5 text-xs text-slate-400">
+              正在等待浏览器恢复 WebGL 渲染环境，或请刷新页面重试。
+            </p>
           </div>
         </div>
       )}
